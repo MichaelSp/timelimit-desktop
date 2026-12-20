@@ -7,15 +7,14 @@ checks, encrypted desktop inventory transport, and a same-user helper that
 survives closing the window. The Android parent can decrypt and manage typed
 desktop app assignments.
 
-This is not an MVP release. Connected devices show category time in the local
-window; it is not a health dashboard. The macOS helper connects foreground observations to policy evaluation,
-usage accounting, durable upload, and system-warning scheduling, but production
+This is not an MVP release. The local window shows per-category used and remaining time for registered devices; it is not a health dashboard. The macOS helper connects foreground observations to policy evaluation, usage accounting, durable upload, and system-warning scheduling, but production
 eligibility stays closed because the public-API lock state is unknown. Policy-
 triggered process termination is not wired: current process-signature evidence
 cannot safely exclude same-PID `exec` races or bind identity to termination.
 Thus the runtime does not currently account usage, issue production warnings,
-or enforce limits. See [docs/mvp-scope.md](docs/mvp-scope.md) for the complete
-implementation inventory and acceptance gaps.
+or enforce limits. The [full product scope](docs/product-scope.md) defines the
+release requirements and acceptance gates; [the MVP inventory](docs/mvp-scope.md)
+records the experimental implementation and its gaps.
 
 On macOS, Quartz idle sampling uses the spec's five-minute default. Startup
 active-session state comes from CoreGraphics' on-console and login-done facts;
