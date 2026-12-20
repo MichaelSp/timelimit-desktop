@@ -257,7 +257,9 @@ fn exact_legacy_requests_and_safe_frontend_status() {
     assert!(status.registered);
     assert!(status.last_sync_unix_seconds.is_some());
     assert!(status.limitation.contains("OS credential store"));
-    assert!(status.limitation.contains("No monitoring"));
+    assert!(status.limitation.contains("Foreground app identities and display names may be observed"));
+    assert!(status.limitation.contains("uploaded as encrypted inventory"));
+    assert!(status.limitation.contains("Production usage accounting and policy-triggered enforcement are not active"));
     let serialized = serde_json::to_string(&status).unwrap();
     assert!(!serialized.contains(TOKEN));
     assert!(!serialized.contains("deviceAuthToken"));

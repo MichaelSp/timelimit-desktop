@@ -9,6 +9,10 @@ dl { display: grid; grid-template-columns: minmax(8rem, 1fr) 2fr; gap: .9rem 1re
 dt { font-weight: 600; }
 dd { margin: 0; overflow-wrap: anywhere; }
 footer { font-size: .85rem; color: #455568; }
+#setup-disclosure h2 { margin: 1.5rem 0 .75rem; font-size: 1.35rem; }
+#setup-disclosure h3 { margin: 1.25rem 0 .35rem; font-size: 1rem; }
+#setup-disclosure p { margin: .35rem 0 .75rem; }
+#setup-disclosure .notice { margin: .75rem 0 1rem; }
 fieldset { display: grid; gap: .6rem; border: 1px solid #a6b0ba; border-radius: .4rem; margin: 1rem 0; }
 input, button { font: inherit; padding: .6rem; min-width: 0; }
 button { cursor: pointer; }

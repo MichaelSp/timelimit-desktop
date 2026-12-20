@@ -26,7 +26,7 @@ pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DESKTOP_ACTIONS_PER_REQUEST: usize = 50;
 const ANDROID_INT_MAX: u64 = i32::MAX as u64;
-pub const LIMITATION: &str = "When protected credential storage is available, device credentials are kept only in the OS credential store. No monitoring, policy evaluation, or enforcement is active.";
+pub const LIMITATION: &str = "When protected credential storage is available, device credentials are kept only in the OS credential store. Foreground app identities and display names may be observed and uploaded as encrypted inventory for parent app assignment. Production usage accounting and policy-triggered enforcement are not active.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
