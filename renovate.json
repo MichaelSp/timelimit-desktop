@@ -3,4 +3,5 @@
   "extends": [
     "github>MichaelSp/MichaelSp//.github/renovate.json5"
   ]
+  "enabledManagers": ["cargo", "npm", "bun", "github-actions"],
 }

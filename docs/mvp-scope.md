@@ -14,8 +14,9 @@ slices, not end-to-end acceptance.
   because they cannot be validated on this host.
 - One parent-authorized TimeLimit child/device per standard OS account.
 - A Tauri tray application backed by a native service and a per-session
-  observer. The user-facing app contains no progress/health dashboard.
-  Closing the tray must not stop observation or enforcement.
+  observer. When registered, the local window shows category time; it is not a
+  progress/health dashboard. Closing the tray must not stop observation or
+  enforcement.
 - Direct, manually installed development/release packages are sufficient for
   MVP validation. Production signing, auto-update, MDM, App Store, Windows
   ARM64, and Intel macOS are follow-up release work.
@@ -44,8 +45,9 @@ slices, not end-to-end acceptance.
    resolve and terminate the verified process instance for a blocked supported
    app. The app may run briefly before termination and unsaved work can be
    lost; setup and actionable system warning must say so. Service/observer/clock/policy
-   degradation is reported to the parent. The desktop app must not show status,
-   health, sync-progress, or remaining-time text.
+   degradation is reported to the parent. The desktop app may show per-category
+   used and remaining time only while the device is registered; it must not show
+   observer health, enforcement health, or sync-progress.
 
 ## Required server and parent compatibility gate
 
@@ -73,8 +75,9 @@ invariant). Existing operator server UI is not the parent-management UI.
   registration is tracked separately and is not claimed complete from this
   Mac-only validation.
 - Each client reports connected/last-sync/observer/enforcement health to the
-  parent; tray exit leaves service and observer operating. The local app does
-  not show status, health, sync-progress, or remaining-time text.
+  parent; tray exit leaves service and observer operating. The local app shows
+  category time only for a registered device, and does not show health or
+  sync-progress.
 - A rule made by the compatible parent reaches the macOS device; an updated rule
   takes effect without reinstalling. Windows parity remains unverified here.
 - A supported foreground app accrues only eligible active usage. Lock, sleep,
