@@ -1,8 +1,10 @@
 # TimeLimit Desktop MVP scope
 
-This is the delivery boundary for the first usable Windows/macOS desktop
-client. It supersedes any ambiguous interpretation of an observe-only tray
-prototype as an MVP.
+This is the historical MVP boundary and experimental implementation inventory.
+The [full product scope](product-scope.md) defines the current product
+requirements and release gates; the MVP boundary below does not establish
+product readiness. Implementation notes in this document describe experimental
+slices, not end-to-end acceptance.
 
 ## Supported release
 
