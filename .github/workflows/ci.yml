@@ -25,10 +25,10 @@ jobs:
           GIT_CONFIG_KEY_0: init.defaultObjectFormat
           GIT_CONFIG_VALUE_0: sha256
         with:
-          ref: ${{ github.event.pull_request.head.ref || github.ref_name }}
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-      - uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - name: Check Rust formatting
         run: cargo fmt --all --check
@@ -47,13 +47,10 @@ jobs:
           GIT_CONFIG_KEY_0: init.defaultObjectFormat
           GIT_CONFIG_VALUE_0: sha256
         with:
-          ref: ${{ github.event.pull_request.head.ref || github.ref_name }}
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          persist-credentials: false
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
       - name: Install UI dependencies
         working-directory: ui
         run: npm ci
@@ -78,15 +75,24 @@ jobs:
           GIT_CONFIG_KEY_0: init.defaultObjectFormat
           GIT_CONFIG_VALUE_0: sha256
         with:
-          ref: ${{ github.event.pull_request.head.ref || github.ref_name }}
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install UI dependencies for native tests
+        working-directory: ui
+        run: npm ci
+      - name: Build UI for native tests
+        working-directory: ui
+        run: npm run build
       - name: Install Linux Tauri dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential curl file libayatana-appindicator3-dev libssl-dev librsvg2-dev libwebkit2gtk-4.1-dev patchelf
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - name: Check native formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
@@ -105,8 +111,7 @@ jobs:
           GIT_CONFIG_KEY_0: init.defaultObjectFormat
           GIT_CONFIG_VALUE_0: sha256
         with:
-          ref: ${{ github.event.pull_request.head.ref || github.ref_name }}
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: '1.24.x'
