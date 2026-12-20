@@ -1801,11 +1801,7 @@ mod tests {
     fn observer_failure_missing_identity_and_stale_samples_are_inactive() {
         let snapshot = snapshot();
         assert!(check(&snapshot, &NativeForegroundAppObservation::unavailable()).is_none());
-        assert!(check(
-            &snapshot,
-            &crate::unsupported_platform_observation()
-        )
-        .is_none());
+        assert!(check(&snapshot, &crate::unsupported_platform_observation()).is_none());
         let mut observation = observed();
         observation.bundle_id = None;
         assert!(check(&snapshot, &observation).is_none());

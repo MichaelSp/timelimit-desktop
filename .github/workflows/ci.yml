@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: CI / core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+      - name: Test Rust workspace
+        run: cargo test --workspace
+      - name: Lint Rust workspace
+        run: cargo clippy --workspace --all-targets
+
+  ui:
+    name: CI / ui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+      - name: Check UI types
+        working-directory: ui
+        run: npm run check
+      - name: Build UI
+        working-directory: ui
+        run: npm run build
+
+  native:
+    name: CI / native (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl file libayatana-appindicator3-dev libssl-dev librsvg2-dev libwebkit2gtk-4.1-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check native formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+      - name: Test native shell
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Lint native shell
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+
+  workflow-lint:
+    name: CI / workflow lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+      - name: Lint GitHub Actions workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+      - name: Validate Renovate configuration
+        run: npx --yes --package renovate@45 -- renovate-config-validator --strict
+
+  release-drafter-check:
+    name: CI / release title
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: release-drafter/release-drafter/check-pr@v8
+
+  required:
+    name: CI / required
+    if: always()
+    needs: [core, ui, native, workflow-lint, release-drafter-check]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all CI jobs to pass
+        env:
+          CORE_RESULT: ${{ needs.core.result }}
+          UI_RESULT: ${{ needs.ui.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+          WORKFLOW_LINT_RESULT: ${{ needs.workflow-lint.result }}
+          RELEASE_DRAFTER_RESULT: ${{ needs.release-drafter-check.result }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          test "$CORE_RESULT" = success
+          test "$UI_RESULT" = success
+          test "$NATIVE_RESULT" = success
+          test "$WORKFLOW_LINT_RESULT" = success
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            test "$RELEASE_DRAFTER_RESULT" = success
+          fi

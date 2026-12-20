@@ -61,6 +61,17 @@ The pure Rust workspace excludes the native shell. Store tests use bundled
 SQLite; a C compiler may be needed. The shell has its own Cargo manifest and
 lockfile.
 
+## Repository automation
+
+Pull requests and pushes to `main` run Rust formatting, tests and Clippy, UI
+type-check/build, native shell tests on Linux/macOS/Windows, and workflow lint.
+CodeQL scans Rust, TypeScript, and Actions workflows. Renovate is configured for
+weekly Cargo, npm, Bun, and Actions updates; its GitHub App must be enabled for
+the repository. Release Drafter keeps an unreleased draft and derives SemVer
+bumps from Conventional Commit messages (`!` breaking change, `feat` minor,
+`fix`/`perf` patch). A weekly workflow publishes the draft only when commits
+exist since the last release.
+
 Manual native check: launch the app, enroll only with a parent-issued code,
 confirm unavailable or unknown values stay explicit, close/reopen through the
 tray, and quit from the tray. macOS helper registration is opt-in; see the

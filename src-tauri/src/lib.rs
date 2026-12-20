@@ -544,7 +544,9 @@ fn persist_policy_snapshot(
     let store = guard.as_mut().ok_or("Local policy storage unavailable.")?;
     if health != PolicyHealth::UnsupportedPolicy && usage_frontier.is_some() {
         store.save_policy_snapshot_after_pull(&stored, reconcile_through, usage_frontier)
-    } else if let Some(through) = reconcile_through.filter(|_| health != PolicyHealth::UnsupportedPolicy) {
+    } else if let Some(through) =
+        reconcile_through.filter(|_| health != PolicyHealth::UnsupportedPolicy)
+    {
         store.save_policy_snapshot_after_receipt(&stored, through)
     } else {
         store.save_policy_snapshot(&stored)

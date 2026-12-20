@@ -4,12 +4,7 @@
 //! Rust's `Instant` contract. Its nanosecond result is converted only by
 //! division, so conversion cannot overflow.
 
-use std::num::NonZeroU64;
-
-const NANOS_PER_MILLI: NonZeroU64 = match NonZeroU64::new(1_000_000) {
-    Some(value) => value,
-    None => unreachable!(),
-};
+const NANOS_PER_MILLI: u64 = 1_000_000;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -45,7 +40,7 @@ pub(super) fn unix_ms() -> u64 {
     {
         // The API returns nanoseconds directly and has no error sentinel; zero is valid only at boot.
         let nanos = unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC_RAW) };
-        nanos / NANOS_PER_MILLI.get()
+        nanos / NANOS_PER_MILLI
     }
     #[cfg(target_os = "windows")]
     {
@@ -72,6 +67,6 @@ mod tests {
 
     #[test]
     fn millisecond_conversion_cannot_overflow() {
-        assert_eq!(u64::MAX / NANOS_PER_MILLI.get(), 18_446_744_073_709);
+        assert_eq!(u64::MAX / NANOS_PER_MILLI, 18_446_744_073_709);
     }
 }

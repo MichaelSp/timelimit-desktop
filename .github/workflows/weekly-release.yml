@@ -1,0 +1,47 @@
+name: Weekly Release
+
+on:
+  schedule:
+    - cron: '0 16 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: weekly-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish pending draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check for commits since the last release
+        id: pending
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          latest_tag="$(gh release list --limit 100 --exclude-drafts --json tagName --jq '.[0].tagName // ""')"
+          if [[ -z "$latest_tag" ]]; then
+            count="$(git rev-list --count HEAD)"
+          else
+            count="$(git rev-list --count "${latest_tag}..HEAD")"
+          fi
+          echo "Unreleased commits: $count"
+          if (( count > 0 )); then
+            echo 'has_changes=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'has_changes=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish the weekly release
+        if: steps.pending.outputs.has_changes == 'true'
+        uses: release-drafter/release-drafter@v8
+        with:
+          publish: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
