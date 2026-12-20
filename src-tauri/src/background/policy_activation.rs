@@ -1,6 +1,6 @@
 //! Native owner evaluation seam. Results cannot authorize usage writes or enforcement.
 
-use super::super::NativeForegroundAppObservation;
+use crate::NativeForegroundAppObservation;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use timelimit_policy::remaining_time::{
@@ -146,6 +146,59 @@ pub(super) struct ForegroundSample<'a> {
     pub observation: &'a NativeForegroundAppObservation,
     /// Caller-measured monotonic age, never inferred from cached wall time.
     pub age: Duration,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct CategoryDashboard {
+    categories: Vec<CategoryDashboardItem>,
+}
+
+#[derive(serde::Serialize)]
+struct CategoryDashboardItem {
+    id: String,
+    name: String,
+    used_millis: Option<u64>,
+    remaining_millis: Option<u64>,
+}
+
+/// Presents only a fresh, identity-bound snapshot and the same trusted
+/// calendar and local usage overlay used by native policy evaluation.
+pub(super) fn category_dashboard(
+    snapshot: &PolicySnapshot,
+    binding: &str,
+    clock: &timelimit_protocol::clock::TrustedClock,
+    monotonic_now_ms: u64,
+) -> Option<CategoryDashboard> {
+    let time = EvaluationTime::from_trusted_clock(clock, monotonic_now_ms)?;
+    if snapshot.health != PolicyHealth::Ready
+        || snapshot.enrollment_binding != binding
+        || time
+            .now_unix_seconds
+            .checked_sub(snapshot.received_at_unix_seconds)?
+            > MAX_POLICY_AGE_SECONDS
+    {
+        return None;
+    }
+    let day = u64::try_from(time.day_epoch).ok()?;
+    let mut categories = Vec::with_capacity(snapshot.policy.categories.len());
+    for category in &snapshot.policy.categories {
+        let used_millis = category
+            .usage
+            .iter()
+            .filter(|item| item.day == day && item.start_minute == 0 && item.end_minute == 1439)
+            .map(|item| item.used_ms)
+            .max();
+        let remaining_millis = category_remaining(category, time)?
+            .map(|remaining| remaining.including_extra_time_ms());
+        categories.push(CategoryDashboardItem {
+            id: category.category_id.clone(),
+            name: category.title.clone(),
+            used_millis,
+            remaining_millis,
+        });
+    }
+    categories.sort_by_cached_key(|category| (category.name.to_lowercase(), category.id.clone()));
+    Some(CategoryDashboard { categories })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -506,6 +559,34 @@ pub(super) fn evaluate(
     if matching.next().is_some() || app.device_id != enrollment.device_id {
         return None;
     }
+    let remaining = category_remaining(category, time)?;
+    let limits_temporarily_disabled =
+        time.now_upper_bound_unix_ms < category.disable_limits_until_ms;
+    Some(EvaluatedPolicy {
+        category_id: category.category_id.clone(),
+        normal_remaining_ms: remaining.map_or(0, |value| value.default_ms()),
+        extra_remaining_ms: remaining.map_or(0, |value| {
+            value
+                .including_extra_time_ms()
+                .saturating_sub(value.default_ms())
+        }),
+        remaining,
+        blocked_at_current_minute: !limits_temporarily_disabled
+            && category.blocked_minute_ranges.iter().any(|range| {
+                let minute = (time.day_of_week * 1_440 + time.minute_of_day) as u64;
+                range.start_minute <= minute && minute < range.end_minute
+            }),
+        temporary_block_active: category.temp_blocked
+            && (category.temp_block_time_ms == 0
+                || time.now_lower_bound_unix_ms <= category.temp_block_time_ms),
+        day_epoch: u64::try_from(time.day_epoch).ok()?,
+    })
+}
+
+fn category_remaining(
+    category: &timelimit_store::CachedCategory,
+    time: EvaluationTime,
+) -> Option<Option<RemainingTime>> {
     let rules = category
         .rules
         .iter()
@@ -544,8 +625,8 @@ pub(super) fn evaluate(
         };
     let limits_temporarily_disabled =
         time.now_upper_bound_unix_ms < category.disable_limits_until_ms;
-    let remaining = if limits_temporarily_disabled {
-        None
+    if limits_temporarily_disabled {
+        Some(None)
     } else {
         get_remaining_time_at(
             time.day_of_week,
@@ -556,27 +637,8 @@ pub(super) fn evaluate(
             time.first_day_of_week_as_epoch_day,
             time.now_lower_bound_unix_ms,
         )
-        .ok()?
-    };
-    Some(EvaluatedPolicy {
-        category_id: category.category_id.clone(),
-        normal_remaining_ms: remaining.map_or(0, |value| value.default_ms()),
-        extra_remaining_ms: remaining.map_or(0, |value| {
-            value
-                .including_extra_time_ms()
-                .saturating_sub(value.default_ms())
-        }),
-        remaining,
-        blocked_at_current_minute: !limits_temporarily_disabled
-            && category.blocked_minute_ranges.iter().any(|range| {
-                let minute = (time.day_of_week * 1_440 + time.minute_of_day) as u64;
-                range.start_minute <= minute && minute < range.end_minute
-            }),
-        temporary_block_active: category.temp_blocked
-            && (category.temp_block_time_ms == 0
-                || time.now_lower_bound_unix_ms <= category.temp_block_time_ms),
-        day_epoch: u64::try_from(time.day_epoch).ok()?,
-    })
+        .ok()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -860,6 +922,81 @@ mod tests {
                 }],
             },
         }
+    }
+
+    #[test]
+    fn dashboard_uses_current_day_overlay_and_extra_time() {
+        let clock = trusted_clock(8_640_000_000, 0);
+        let mut policy = snapshot();
+        policy.received_at_unix_seconds = 8_640_000;
+        policy.policy.categories[0].extra_time_ms = 20_000;
+        assert!(apply_usage_effects(
+            &mut policy,
+            &[timelimit_store::UsageEffect {
+                action_number: Some(1),
+                category_id: "cat001".into(),
+                day_epoch: 100,
+                baseline_ms: 10_000,
+                extra_baseline_ms: 20_000,
+                extra_baseline_day: -1,
+                used_ms: 5_000,
+                extra_ms: 0,
+            }]
+        ));
+        let result =
+            serde_json::to_value(category_dashboard(&policy, BINDING, &clock, 100).unwrap())
+                .unwrap();
+        assert_eq!(result["categories"][0]["used_millis"], 15_000);
+        assert_eq!(result["categories"][0]["remaining_millis"], 65_000);
+    }
+
+    #[test]
+    fn dashboard_sorts_categories_and_does_not_add_overlapping_slots() {
+        let clock = trusted_clock(8_640_000_000, 0);
+        let mut policy = snapshot();
+        policy.received_at_unix_seconds = 8_640_000;
+        let mut second = policy.policy.categories[0].clone();
+        second.category_id = "cat002".into();
+        second.title = "Art".into();
+        second.rules.clear();
+        second.usage.push(CachedUsage {
+            day: 100,
+            used_ms: 20_000,
+            start_minute: 0,
+            end_minute: 1439,
+        });
+        second.usage.push(CachedUsage {
+            day: 99,
+            used_ms: 50_000,
+            start_minute: 0,
+            end_minute: 1439,
+        });
+        policy.policy.categories.push(second);
+        let result =
+            serde_json::to_value(category_dashboard(&policy, BINDING, &clock, 100).unwrap())
+                .unwrap();
+        assert_eq!(result["categories"][0]["id"], "cat002");
+        assert_eq!(result["categories"][0]["used_millis"], 20_000);
+        assert!(result["categories"][0]["remaining_millis"].is_null());
+        assert_eq!(result["categories"][1]["id"], "cat001");
+    }
+
+    #[test]
+    fn dashboard_rejects_stale_or_wrong_identity_and_preserves_unknown_usage() {
+        let clock = trusted_clock(8_640_000_000, 0);
+        let mut policy = snapshot();
+        policy.received_at_unix_seconds = 8_640_000;
+        policy.policy.categories[0].usage[0].start_minute = 30;
+        policy.policy.categories[0].rules.clear();
+        let result =
+            serde_json::to_value(category_dashboard(&policy, BINDING, &clock, 100).unwrap())
+                .unwrap();
+        assert!(result["categories"][0]["used_millis"].is_null());
+        assert!(result["categories"][0]["remaining_millis"].is_null());
+        assert!(category_dashboard(&policy, "other", &clock, 100).is_none());
+        assert!(category_dashboard(&policy, BINDING, &clock, 121_100).is_none());
+        policy.health = PolicyHealth::UnsupportedPolicy;
+        assert!(category_dashboard(&policy, BINDING, &clock, 100).is_none());
     }
 
     fn observed() -> NativeForegroundAppObservation {
@@ -1666,7 +1803,7 @@ mod tests {
         assert!(check(&snapshot, &NativeForegroundAppObservation::unavailable()).is_none());
         assert!(check(
             &snapshot,
-            &super::super::super::unsupported_platform_observation()
+            &crate::unsupported_platform_observation()
         )
         .is_none());
         let mut observation = observed();

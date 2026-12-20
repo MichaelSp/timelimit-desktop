@@ -7,8 +7,8 @@ checks, encrypted desktop inventory transport, and a same-user helper that
 survives closing the window. The Android parent can decrypt and manage typed
 desktop app assignments.
 
-This is not an MVP release. The local tray/window is not a health dashboard.
-The macOS helper now connects foreground observations to policy evaluation,
+This is not an MVP release. Connected devices show category time in the local
+window; it is not a health dashboard. The macOS helper connects foreground observations to policy evaluation,
 usage accounting, durable upload, and system-warning scheduling, but production
 eligibility stays closed because the public-API lock state is unknown. Policy-
 triggered process termination is not wired: current process-signature evidence

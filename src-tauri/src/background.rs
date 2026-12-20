@@ -27,7 +27,7 @@ use std::{
 const IDENTIFIER: &str = "io.timelimit.desktop.observe";
 const LABEL: &str = "io.timelimit.desktop.observe.background";
 const UNAVAILABLE: &str = "Background service unavailable.";
-const MAX_FRAME: usize = 16 * 1024;
+const MAX_FRAME: usize = 4 * 1024 * 1024;
 const IPC_TIMEOUT: Duration = Duration::from_secs(60);
 const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
@@ -120,6 +120,7 @@ enum Request {
     Status {},
     Foreground {},
     Connection {},
+    CategoryDashboard {},
     Register {
         server_url: String,
         register_token: String,
@@ -544,6 +545,12 @@ pub(super) async fn get_connection_status(
     invoke(client, Request::Connection {}).await
 }
 #[tauri::command]
+pub(super) async fn get_category_dashboard(
+    client: State<'_, Client>,
+) -> Result<Value, &'static str> {
+    invoke(client, Request::CategoryDashboard {}).await
+}
+#[tauri::command]
 pub(super) async fn register_device(
     client: State<'_, Client>,
     server_url: String,
@@ -683,7 +690,10 @@ fn response(
 ) -> Result<Value, &'static str> {
     let read_only = matches!(
         &request,
-        Request::Status {} | Request::Foreground {} | Request::Connection {}
+        Request::Status {}
+            | Request::Foreground {}
+            | Request::Connection {}
+            | Request::CategoryDashboard {}
     );
     let previous_binding = refresh_gate.binding.clone();
     let retained_inputs =
@@ -727,6 +737,20 @@ fn response(
         Request::Foreground {} => serde_json::to_value(observer.status()),
         Request::Connection {} => {
             serde_json::to_value(server.connection.lock().map_err(|_| UNAVAILABLE)?.status())
+        }
+        Request::CategoryDashboard {} => {
+            let inputs = policy.snapshot().1.ok_or(UNAVAILABLE)?;
+            if refresh_gate.binding.as_deref() != Some(inputs.binding.as_str()) {
+                return Err(UNAVAILABLE);
+            }
+            let dashboard = policy_activation::category_dashboard(
+                &inputs.snapshot,
+                &inputs.binding,
+                inputs.clock.as_ref().ok_or(UNAVAILABLE)?,
+                monotonic::unix_ms(),
+            )
+            .ok_or(UNAVAILABLE)?;
+            serde_json::to_value(dashboard)
         }
         Request::Register {
             server_url,
@@ -1916,6 +1940,11 @@ mod tests {
         assert!(matches!(
             read_frame::<Request>(&mut right).unwrap(),
             Request::Connection {}
+        ));
+        write_frame(&mut left, &Request::CategoryDashboard {}).unwrap();
+        assert!(matches!(
+            read_frame::<Request>(&mut right).unwrap(),
+            Request::CategoryDashboard {}
         ));
     }
 

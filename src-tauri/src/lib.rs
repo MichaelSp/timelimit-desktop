@@ -1,15 +1,19 @@
 #[cfg(target_os = "macos")]
 mod background;
 mod enrollment;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod monotonic;
 #[cfg(target_os = "macos")]
 mod process_instance;
 #[cfg(target_os = "macos")]
 mod session_eligibility;
+#[cfg(target_os = "windows")]
+#[path = "background/policy_activation.rs"]
+mod windows_policy_activation;
 #[cfg(target_os = "macos")]
 use background::{
-    get_connection_status, get_foreground_app, get_status, register_device, sync_server_status,
+    get_category_dashboard, get_connection_status, get_foreground_app, get_status, register_device,
+    sync_server_status,
 };
 
 /// CLI service operations are dispatched before constructing any Tauri UI.
@@ -231,6 +235,56 @@ fn get_connection_status(state: State<'_, ServerState>) -> Result<ConnectionStat
 }
 
 #[tauri::command]
+#[cfg(target_os = "windows")]
+fn get_category_dashboard(
+    server: State<'_, ServerState>,
+    store: State<'_, LocalStoreState>,
+) -> Result<serde_json::Value, &'static str> {
+    let connection = server
+        .connection
+        .try_lock()
+        .map_err(|_| "Server operation in progress or unavailable.")?;
+    let binding = connection
+        .policy_enrollment_binding()
+        .ok_or("Category dashboard unavailable.")?
+        .to_owned();
+    let clock = connection
+        .trusted_clock()
+        .cloned()
+        .ok_or("Category dashboard unavailable.")?;
+    let mut store_guard = store
+        .store
+        .lock()
+        .map_err(|_| "Category dashboard unavailable.")?;
+    let local_store = store_guard
+        .as_mut()
+        .ok_or("Category dashboard unavailable.")?;
+    let mut snapshot = local_store
+        .policy_snapshot()
+        .map_err(|_| "Category dashboard unavailable.")?
+        .ok_or("Category dashboard unavailable.")?;
+    let usage_effects = local_store
+        .local_usage_effects(&binding)
+        .map_err(|_| "Category dashboard unavailable.")?;
+    if !windows_policy_activation::apply_usage_effects(&mut snapshot, &usage_effects) {
+        return Err("Category dashboard unavailable.");
+    }
+    let dashboard = windows_policy_activation::category_dashboard(
+        &snapshot,
+        &binding,
+        &clock,
+        monotonic::unix_ms(),
+    )
+    .ok_or("Category dashboard unavailable.")?;
+    serde_json::to_value(dashboard).map_err(|_| "Category dashboard unavailable.")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn get_category_dashboard() -> Result<serde_json::Value, &'static str> {
+    Err("Category dashboard unavailable.")
+}
+
+#[tauri::command]
 #[cfg(not(target_os = "macos"))]
 async fn register_device(
     state: State<'_, ServerState>,
@@ -294,13 +348,15 @@ fn register_with_policy_refresh(
         .ok_or("Local policy storage unavailable.")?
         .to_owned();
     let sync_result = sync_with_durable_requests(&mut connection, &transport, &store);
-    #[cfg(target_os = "macos")]
     let trusted_clock_available = connection.trusted_clock().is_some();
-    #[cfg(not(target_os = "macos"))]
-    let trusted_clock_available = true;
     let pull_succeeded = policy_pull_usable(sync_result.is_ok(), trusted_clock_available);
     match sync_result {
-        Ok(snapshot) => persist_policy_snapshot(&store, &binding, snapshot)?,
+        Ok(snapshot) => persist_policy_snapshot(
+            &store,
+            &binding,
+            snapshot,
+            policy_received_at_unix_seconds(&connection)?,
+        )?,
         Err(
             timelimit_protocol::Error::InvalidResponse
             | timelimit_protocol::Error::ResponseTooLarge,
@@ -350,15 +406,17 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
         .ok_or("Local policy storage unavailable.")?
         .to_owned();
     let sync_result = sync_with_durable_requests(&mut connection, &transport, &store);
-    #[cfg(target_os = "macos")]
     let trusted_clock_available = connection.trusted_clock().is_some();
-    #[cfg(not(target_os = "macos"))]
-    let trusted_clock_available = true;
     let pull_succeeded = policy_pull_usable(sync_result.is_ok(), trusted_clock_available);
     let transient_network_failure =
         matches!(sync_result, Err(timelimit_protocol::Error::NetworkFailure));
     match sync_result {
-        Ok(snapshot) => persist_policy_snapshot(&store, &binding, snapshot)?,
+        Ok(snapshot) => persist_policy_snapshot(
+            &store,
+            &binding,
+            snapshot,
+            policy_received_at_unix_seconds(&connection)?,
+        )?,
         Err(
             timelimit_protocol::Error::InvalidResponse
             | timelimit_protocol::Error::ResponseTooLarge,
@@ -383,11 +441,11 @@ fn sync_with_durable_requests(
         .lock()
         .map_err(|_| timelimit_protocol::Error::Transport)?;
     let store = guard.as_mut().ok_or(timelimit_protocol::Error::Transport)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         connection.sync_with_store_and_monotonic_clock(transport, store, monotonic::unix_ms)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         connection.sync_with_store(transport, store)
     }
@@ -435,21 +493,41 @@ impl LocalStoreState {
     }
 }
 
+fn policy_received_at_unix_seconds(
+    connection: &ServerConnection<Box<dyn EnrollmentStorage>>,
+) -> Result<u64, &'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        let clock = connection
+            .trusted_clock()
+            .ok_or("Category dashboard unavailable.")?;
+        let (now, _) = clock
+            .unix_ms_bounds(monotonic::unix_ms())
+            .map_err(|_| "Category dashboard unavailable.")?;
+        return Ok(now / 1_000);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = connection;
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs())
+            .ok_or("Local policy storage unavailable.")
+    }
+}
+
 fn persist_policy_snapshot(
     store: &Arc<Mutex<Option<Store>>>,
     enrollment_binding: &str,
     snapshot: timelimit_protocol::PolicySnapshot,
+    received_at_unix_seconds: u64,
 ) -> Result<(), &'static str> {
     let health = match snapshot.health {
         timelimit_protocol::PolicyHealth::Inactive => PolicyHealth::Inactive,
         timelimit_protocol::PolicyHealth::Ready => PolicyHealth::Ready,
         timelimit_protocol::PolicyHealth::UnsupportedPolicy => PolicyHealth::UnsupportedPolicy,
     };
-    let received_at_unix_seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_secs())
-        .ok_or("Local policy storage unavailable.")?;
     let mut guard = store
         .lock()
         .map_err(|_| "Local policy storage unavailable.")?;
@@ -619,7 +697,18 @@ fn start_background_sync(server: &ServerState) {
                             sync_with_durable_requests(&mut connection, &transport, &store);
                         match sync_result {
                             Ok(snapshot) => {
-                                let _ = persist_policy_snapshot(&store, &binding, snapshot);
+                                if let Ok(received_at) =
+                                    policy_received_at_unix_seconds(&connection)
+                                {
+                                    let _ = persist_policy_snapshot(
+                                        &store,
+                                        &binding,
+                                        snapshot,
+                                        received_at,
+                                    );
+                                } else {
+                                    let _ = invalidate_policy_snapshot(&store, &binding);
+                                }
                             }
                             Err(
                                 timelimit_protocol::Error::InvalidResponse
@@ -656,6 +745,7 @@ pub fn run() {
             get_status,
             get_foreground_app,
             get_connection_status,
+            get_category_dashboard,
             register_device,
             sync_server_status
         ])
