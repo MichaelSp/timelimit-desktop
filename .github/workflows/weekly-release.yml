@@ -9,6 +9,11 @@ permissions:
   contents: write
   pull-requests: read
 
+env:
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultObjectFormat
+  GIT_CONFIG_VALUE_0: sha256
+
 concurrency:
   group: weekly-release
   cancel-in-progress: false
