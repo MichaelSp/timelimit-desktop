@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>TimeLimit Desktop</title>
+    <link rel="stylesheet" href="styles.css">
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>TimeLimit Desktop</h1>
+      <form id="setup">
+        <fieldset id="setup-fields">
+          <legend>Connect device</legend>
+          <label for="server-url">Server base URL (HTTPS)</label>
+          <input id="server-url" name="serverUrl" type="url" placeholder="https://server.example" maxlength="2048" required>
+          <label for="device-name">Device name</label>
+          <input id="device-name" name="deviceName" type="text" maxlength="256" value="Desktop prototype" required>
+          <label for="register-token">Add-device code</label>
+          <input id="register-token" name="registerToken" type="password" autocomplete="off" maxlength="256" required>
+          <button type="submit">Connect</button>
+        </fieldset>
+      </form>
+      <footer>Closing this window hides it. Use the tray menu to reopen or quit.</footer>
+    </main>
+  </body>
+</html>

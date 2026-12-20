@@ -1,0 +1,12 @@
+fn main() {
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "get_status",
+            "get_foreground_app",
+            "get_connection_status",
+            "register_device",
+            "sync_server_status",
+        ]),
+    ))
+    .expect("failed to build desktop assets and command permissions");
+}

@@ -1,0 +1,5 @@
+[workspace]
+members = ["crates/policy", "crates/accounting", "crates/store", "crates/protocol", "crates/enforcement", "crates/inventory", "crates/keyexchange"]
+# Keep the shared core testable without resolving native GUI dependencies.
+exclude = ["src-tauri"]
+resolver = "2"

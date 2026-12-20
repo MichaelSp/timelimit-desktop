@@ -1,0 +1,69 @@
+# TimeLimit Desktop
+
+TimeLimit Desktop is an experimental Tauri 2 application with a macOS background
+helper and an observe-only Windows shell. The macOS app supports parent-code
+enrollment, protected credential storage, bounded policy pulls, trusted-time
+checks, encrypted desktop inventory transport, and a same-user helper that
+survives closing the window. The Android parent can decrypt and manage typed
+desktop app assignments.
+
+This is not an MVP release. The local tray/window is not a health dashboard.
+The macOS helper now connects foreground observations to policy evaluation,
+usage accounting, durable upload, and system-warning scheduling, but production
+eligibility stays closed because the public-API lock state is unknown. Policy-
+triggered process termination is not wired: current process-signature evidence
+cannot safely exclude same-PID `exec` races or bind identity to termination.
+Thus the runtime does not currently account usage, issue production warnings,
+or enforce limits. See [docs/mvp-scope.md](docs/mvp-scope.md) for the complete
+implementation inventory and acceptance gaps.
+
+On macOS, Quartz idle sampling uses the spec's five-minute default. Startup
+active-session state comes from CoreGraphics' on-console and login-done facts;
+NSWorkspace session and system sleep/wake notifications update it on the AppKit
+run loop. The store has a local usage overlay ledger, and the protocol can
+atomically queue an explicitly supplied `ADD_USED_TIME_V2` action with a stable
+interval ID. Those primitives are now reached by the helper only after strict
+session and policy eligibility. Parent configuration of the idle threshold,
+macOS unlock detection and verified termination, Windows service and observer,
+installer/signing, and end-to-end acceptance remain incomplete.
+
+The macOS helper runs with the logged-in user's permissions; it is not a
+tamper-resistant service. The direct-install `.app` is unsigned and
+notarization, production installers, automatic updates, and native-platform
+integration validation remain release work.
+
+## Development
+
+Use Node.js with bun, Rust/Cargo, and the native [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/).
+Intended targets are macOS 15+ Apple Silicon and Windows 11 x64; these targets
+are not yet release-qualified. Commands run from this directory:
+
+```sh
+bun install --cwd ui
+bun run --cwd ui build
+cargo install tauri-cli --version '^2' --locked
+cargo tauri dev
+```
+
+The UI has no runtime bun dependencies. The static UI is built before launch.
+`cargo tauri build --no-bundle` builds a local executable; it does not package or
+sign a production release.
+
+```sh
+cargo test --workspace
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo fmt --all --check
+npm --prefix ui run check
+npm --prefix ui run build
+cargo check --manifest-path src-tauri/Cargo.toml
+```
+
+The pure Rust workspace excludes the native shell. Store tests use bundled
+SQLite; a C compiler may be needed. The shell has its own Cargo manifest and
+lockfile.
+
+Manual native check: launch the app, enroll only with a parent-issued code,
+confirm unavailable or unknown values stay explicit, close/reopen through the
+tray, and quit from the tray. macOS helper registration is opt-in; see the
+commands and lifecycle limitations in [docs/mvp-scope.md](docs/mvp-scope.md).
+Compilation alone does not validate AppKit, launchd, or tray behavior.

@@ -1,0 +1,759 @@
+//! Read-only local status. No observer, policy evaluation, accounting, or enforcement.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnforcementLevel {
+    Observe,
+}
+
+impl EnforcementLevel {
+    pub fn label(self) -> &'static str {
+        "Observe only"
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    NotConfigured,
+}
+
+impl Health {
+    pub fn label(self) -> &'static str {
+        "Not configured — no observer or policy"
+    }
+}
+
+/// `None` in status means unknown, never unlimited or zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemainingTime {
+    LimitedSeconds(u64),
+    Unlimited,
+}
+
+pub fn remaining_time_label(remaining: Option<RemainingTime>) -> String {
+    match remaining {
+        None => "Unknown".into(),
+        Some(RemainingTime::Unlimited) => "Unlimited".into(),
+        Some(RemainingTime::LimitedSeconds(seconds)) => format!("{seconds} seconds"),
+    }
+}
+
+/// Android-compatible local calendar coordinates derived from a bounded Unix
+/// time interval and an explicit IANA timezone. The interval is usable only if
+/// both inclusive endpoints resolve to the same local date and minute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarCoordinates {
+    pub day_of_week: i32,
+    pub day_of_epoch: i64,
+    pub minute_of_day: i32,
+    pub first_day_of_week_as_epoch_day: i64,
+}
+
+pub fn calendar_coordinates(
+    lower_unix_ms: u64,
+    upper_unix_ms: u64,
+    time_zone: &str,
+) -> Option<CalendarCoordinates> {
+    use chrono::{DateTime, Datelike, Timelike, Utc};
+    use chrono_tz::Tz;
+
+    if lower_unix_ms > upper_unix_ms {
+        return None;
+    }
+    let timezone = time_zone.parse::<Tz>().ok()?;
+    let local = |millis: u64| {
+        let millis = i64::try_from(millis).ok()?;
+        let utc = DateTime::<Utc>::from_timestamp_millis(millis)?;
+        Some(utc.with_timezone(&timezone))
+    };
+    let lower = local(lower_unix_ms)?;
+    let upper = local(upper_unix_ms)?;
+    if lower.date_naive() != upper.date_naive()
+        || lower.hour() != upper.hour()
+        || lower.minute() != upper.minute()
+    {
+        return None;
+    }
+    let day_of_week = lower.weekday().num_days_from_monday() as i32;
+    let day_of_epoch = lower
+        .date_naive()
+        .signed_duration_since(chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?)
+        .num_days();
+    Some(CalendarCoordinates {
+        day_of_week,
+        day_of_epoch,
+        minute_of_day: (lower.hour() * 60 + lower.minute()) as i32,
+        first_day_of_week_as_epoch_day: day_of_epoch - i64::from(day_of_week),
+    })
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::calendar_coordinates;
+
+    #[test]
+    fn derives_android_calendar_fields_with_timezone_offset() {
+        // 1970-01-04 23:30 UTC is Monday 00:30 in Berlin.
+        let coordinates = calendar_coordinates(343_800_000, 343_800_999, "Europe/Berlin").unwrap();
+        assert_eq!(coordinates.day_of_epoch, 4);
+        assert_eq!(coordinates.day_of_week, 0);
+        assert_eq!(coordinates.minute_of_day, 30);
+        assert_eq!(coordinates.first_day_of_week_as_epoch_day, 4);
+    }
+
+    #[test]
+    fn monday_index_and_week_start_work_across_week_boundary() {
+        // 1970-01-04 Sunday 23:59 UTC.
+        let sunday = calendar_coordinates(345_540_000, 345_540_000, "UTC").unwrap();
+        assert_eq!(sunday.day_of_epoch, 3);
+        assert_eq!(sunday.day_of_week, 6);
+        assert_eq!(sunday.first_day_of_week_as_epoch_day, -3);
+        // Monday 00:00 UTC starts a new week.
+        let monday = calendar_coordinates(345_600_000, 345_600_000, "UTC").unwrap();
+        assert_eq!(monday.day_of_epoch, 4);
+        assert_eq!(monday.day_of_week, 0);
+        assert_eq!(monday.first_day_of_week_as_epoch_day, 4);
+    }
+
+    #[test]
+    fn rejects_uncertainty_crossing_a_minute_or_date() {
+        assert!(calendar_coordinates(59_999, 60_000, "UTC").is_none());
+        assert!(calendar_coordinates(86_399_999, 86_400_000, "UTC").is_none());
+        assert!(calendar_coordinates(2, 1, "UTC").is_none());
+    }
+
+    #[test]
+    fn dst_changes_use_each_endpoint_timezone_offset() {
+        // Berlin spring-forward: 00:59 UTC -> 01:59 local, 01:00 UTC -> 03:00.
+        assert!(
+            calendar_coordinates(1_711_846_740_000, 1_711_846_800_000, "Europe/Berlin").is_none()
+        );
+        // A single instant after the transition maps to 03:00 local.
+        assert_eq!(
+            calendar_coordinates(1_711_846_800_000, 1_711_846_800_000, "Europe/Berlin")
+                .unwrap()
+                .minute_of_day,
+            180
+        );
+        // Fall-back: the repeated 02:00 hour starts at 01:00 UTC.
+        assert!(
+            calendar_coordinates(1_729_990_740_000, 1_729_990_800_000, "Europe/Berlin").is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_timezone_and_out_of_range_instants() {
+        assert!(calendar_coordinates(0, 0, "not/a-zone").is_none());
+        assert!(calendar_coordinates(u64::MAX, u64::MAX, "UTC").is_none());
+    }
+}
+
+/// Android-compatible time-limit arithmetic, deliberately isolated from status/UI.
+///
+/// This is a pure calculation over caller-supplied local-day coordinates. It does
+/// not establish a timezone, category membership, session eligibility, or whether
+/// supplied usage is trustworthy.
+pub mod remaining_time {
+    pub const MINUTE_OF_DAY_MIN: i32 = 0;
+    pub const MINUTE_OF_DAY_MAX: i32 = 1_439;
+    const ALL_DAYS_MASK: i16 = 0b111_1111;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum InvalidData {
+        DayMask,
+        MaximumTime,
+        MinuteOfDay,
+        DayOfEpoch,
+        UsedTime,
+        DayOfWeek,
+        ExtraTime,
+        Overflow,
+    }
+
+    /// The rule fields used by Android `RemainingTime.kt`, plus server expiry
+    /// metadata. No category, session, wire, or persistence fields live here.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TimeLimitRule {
+        expires_at_ms: Option<u64>,
+        day_mask: u8,
+        maximum_time_ms: u64,
+        start_minute_of_day: u16,
+        end_minute_of_day: u16,
+        per_day: bool,
+        apply_to_extra_time_usage: bool,
+    }
+
+    impl TimeLimitRule {
+        pub fn new(
+            day_mask: i16,
+            maximum_time_ms: i64,
+            start_minute_of_day: i32,
+            end_minute_of_day: i32,
+            per_day: bool,
+            apply_to_extra_time_usage: bool,
+        ) -> Result<Self, InvalidData> {
+            if !(0..=ALL_DAYS_MASK).contains(&day_mask) {
+                return Err(InvalidData::DayMask);
+            }
+            let maximum_time_ms =
+                u64::try_from(maximum_time_ms).map_err(|_| InvalidData::MaximumTime)?;
+            let (start_minute_of_day, end_minute_of_day) =
+                checked_minute_range(start_minute_of_day, end_minute_of_day)?;
+            Ok(Self {
+                expires_at_ms: None,
+                day_mask: day_mask as u8,
+                maximum_time_ms,
+                start_minute_of_day,
+                end_minute_of_day,
+                per_day,
+                apply_to_extra_time_usage,
+            })
+        }
+
+        /// Adds a server expiry. The caller supplies the lower end of the
+        /// trusted clock interval when evaluating, so uncertainty keeps a rule
+        /// active until expiry is certainly reached.
+        pub fn with_expiry(mut self, expires_at_ms: Option<u64>) -> Result<Self, InvalidData> {
+            if expires_at_ms.is_some_and(|expiry| expiry == 0 || expiry > 9_007_199_254_740_991) {
+                return Err(InvalidData::MaximumTime);
+            }
+            self.expires_at_ms = expires_at_ms;
+            Ok(self)
+        }
+
+        pub fn expires_at_ms(&self) -> Option<u64> {
+            self.expires_at_ms
+        }
+
+        pub fn day_mask(&self) -> u8 {
+            self.day_mask
+        }
+        pub fn maximum_time_ms(&self) -> u64 {
+            self.maximum_time_ms
+        }
+        pub fn start_minute_of_day(&self) -> u16 {
+            self.start_minute_of_day
+        }
+        pub fn end_minute_of_day(&self) -> u16 {
+            self.end_minute_of_day
+        }
+        pub fn per_day(&self) -> bool {
+            self.per_day
+        }
+        pub fn apply_to_extra_time_usage(&self) -> bool {
+            self.apply_to_extra_time_usage
+        }
+    }
+
+    /// One already-accounted Android usage slot. Multiple matching slots on one
+    /// day do not add together: Android retains the largest value for that day.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct UsedTimeItem {
+        day_of_epoch: i32,
+        used_ms: u64,
+        start_minute_of_day: u16,
+        end_minute_of_day: u16,
+    }
+
+    impl UsedTimeItem {
+        pub fn new(
+            day_of_epoch: i64,
+            used_ms: i64,
+            start_minute_of_day: i32,
+            end_minute_of_day: i32,
+        ) -> Result<Self, InvalidData> {
+            let day_of_epoch = i32::try_from(day_of_epoch)
+                .ok()
+                .filter(|day| *day >= 0)
+                .ok_or(InvalidData::DayOfEpoch)?;
+            let used_ms = u64::try_from(used_ms).map_err(|_| InvalidData::UsedTime)?;
+            let (start_minute_of_day, end_minute_of_day) =
+                checked_minute_range(start_minute_of_day, end_minute_of_day)?;
+            Ok(Self {
+                day_of_epoch,
+                used_ms,
+                start_minute_of_day,
+                end_minute_of_day,
+            })
+        }
+
+        pub fn day_of_epoch(&self) -> i32 {
+            self.day_of_epoch
+        }
+        pub fn used_ms(&self) -> u64 {
+            self.used_ms
+        }
+        pub fn start_minute_of_day(&self) -> u16 {
+            self.start_minute_of_day
+        }
+        pub fn end_minute_of_day(&self) -> u16 {
+            self.end_minute_of_day
+        }
+    }
+
+    /// Result equivalent to Android's `RemainingTime`: `including_extra_time`
+    /// never falls below `default`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RemainingTime {
+        including_extra_time_ms: u64,
+        default_ms: u64,
+    }
+
+    impl RemainingTime {
+        fn new(including_extra_time_ms: u64, default_ms: u64) -> Result<Self, InvalidData> {
+            if including_extra_time_ms < default_ms {
+                return Err(InvalidData::Overflow);
+            }
+            Ok(Self {
+                including_extra_time_ms,
+                default_ms,
+            })
+        }
+
+        pub fn including_extra_time_ms(&self) -> u64 {
+            self.including_extra_time_ms
+        }
+        pub fn default_ms(&self) -> u64 {
+            self.default_ms
+        }
+        pub fn has_remaining_time(&self) -> bool {
+            self.including_extra_time_ms > 0
+        }
+        pub fn using_extra_time(&self) -> bool {
+            self.including_extra_time_ms > 0 && self.default_ms == 0
+        }
+
+        /// The restrictive intersection Android uses for independently active rules.
+        pub fn restrictive_min(
+            a: Option<Self>,
+            b: Option<Self>,
+        ) -> Result<Option<Self>, InvalidData> {
+            match (a, b) {
+                (None, other) | (other, None) => Ok(other),
+                (Some(a), Some(b)) => Self::new(
+                    a.including_extra_time_ms.min(b.including_extra_time_ms),
+                    a.default_ms.min(b.default_ms),
+                )
+                .map(Some),
+            }
+        }
+    }
+
+    /// Returns rules active at this weekday/minute. Both start and end minutes are
+    /// inclusive, matching Android.
+    pub fn get_rules_related_to_day<'a>(
+        day_of_week: i32,
+        minute_of_day: i32,
+        rules: &'a [TimeLimitRule],
+    ) -> Result<Vec<&'a TimeLimitRule>, InvalidData> {
+        validate_day_and_minute(day_of_week, minute_of_day)?;
+        let bit = 1_u8 << day_of_week;
+        Ok(rules
+            .iter()
+            .filter(|rule| {
+                rule.day_mask & bit != 0
+                    && minute_of_day >= i32::from(rule.start_minute_of_day)
+                    && minute_of_day <= i32::from(rule.end_minute_of_day)
+            })
+            .collect())
+    }
+
+    /// Computes usage exactly as Android does. A matching usage slot must be
+    /// wholly inside the rule's inclusive minute range; partial overlap is ignored.
+    /// For selected-week rules, matching weekday slots are pooled across the week.
+    /// For daily rules, only `day_of_week_for_daily_rule` is returned.
+    pub fn get_used_time(
+        used_times: &[UsedTimeItem],
+        rule: &TimeLimitRule,
+        first_day_of_week_as_epoch_day: i64,
+        day_of_week_for_daily_rule: Option<i32>,
+    ) -> Result<u64, InvalidData> {
+        let first_day = checked_week_start(first_day_of_week_as_epoch_day)?;
+        if let Some(day_of_week) = day_of_week_for_daily_rule {
+            if !(0..=6).contains(&day_of_week) {
+                return Err(InvalidData::DayOfWeek);
+            }
+        }
+        let mut used_by_day = [0_u64; 7];
+        for item in used_times {
+            let offset = i64::from(item.day_of_epoch) - i64::from(first_day);
+            if !(0..=6).contains(&offset) {
+                continue;
+            }
+            let day = offset as usize;
+            let day_mask_matches = rule.day_mask & (1_u8 << day) != 0;
+            let day_matches = rule.per_day || day_mask_matches;
+            let hour_matches = rule.start_minute_of_day <= item.start_minute_of_day
+                && rule.end_minute_of_day >= item.end_minute_of_day;
+            if day_matches && hour_matches {
+                used_by_day[day] = used_by_day[day].max(item.used_ms);
+            }
+        }
+        match day_of_week_for_daily_rule {
+            Some(day) => Ok(used_by_day[day as usize]),
+            None => used_by_day.into_iter().try_fold(0_u64, |total, used| {
+                total.checked_add(used).ok_or(InvalidData::Overflow)
+            }),
+        }
+    }
+
+    /// Computes the active rule intersection and Android's extra-time behavior.
+    /// `None` means no active rules, not unlimited time.
+    pub fn get_remaining_time(
+        day_of_week: i32,
+        minute_of_day: i32,
+        used_times: &[UsedTimeItem],
+        rules: &[TimeLimitRule],
+        extra_time_ms: i64,
+        first_day_of_week_as_epoch_day: i64,
+    ) -> Result<Option<RemainingTime>, InvalidData> {
+        get_remaining_time_at(
+            day_of_week,
+            minute_of_day,
+            used_times,
+            rules,
+            extra_time_ms,
+            first_day_of_week_as_epoch_day,
+            0,
+        )
+    }
+
+    /// Evaluates rules at the conservative lower bound of trusted current
+    /// time. Expiry equal to this instant is inactive; later expiry remains
+    /// active even when the upper bound crosses it.
+    pub fn get_remaining_time_at(
+        day_of_week: i32,
+        minute_of_day: i32,
+        used_times: &[UsedTimeItem],
+        rules: &[TimeLimitRule],
+        extra_time_ms: i64,
+        first_day_of_week_as_epoch_day: i64,
+        now_lower_bound_ms: u64,
+    ) -> Result<Option<RemainingTime>, InvalidData> {
+        validate_day_and_minute(day_of_week, minute_of_day)?;
+        let extra_time_ms = u64::try_from(extra_time_ms).map_err(|_| InvalidData::ExtraTime)?;
+        let active: Vec<_> = rules
+            .iter()
+            .copied()
+            .filter(|rule| {
+                rule.expires_at_ms
+                    .is_none_or(|expiry| expiry > now_lower_bound_ms)
+            })
+            .collect();
+        let related = get_rules_related_to_day(day_of_week, minute_of_day, &active)?;
+        let default = remaining_for_rules(
+            used_times,
+            &related,
+            false,
+            first_day_of_week_as_epoch_day,
+            day_of_week,
+        )?;
+        let with_extra = remaining_for_rules(
+            used_times,
+            &related,
+            true,
+            first_day_of_week_as_epoch_day,
+            day_of_week,
+        )?;
+        match (default, with_extra) {
+            (None, None) => Ok(None),
+            (Some(default), Some(with_extra)) => {
+                let additional = with_extra
+                    .checked_sub(default)
+                    .ok_or(InvalidData::Overflow)?;
+                RemainingTime::new(
+                    default
+                        .checked_add(extra_time_ms.min(additional))
+                        .ok_or(InvalidData::Overflow)?,
+                    default,
+                )
+                .map(Some)
+            }
+            (Some(default), None) => RemainingTime::new(
+                default
+                    .checked_add(extra_time_ms)
+                    .ok_or(InvalidData::Overflow)?,
+                default,
+            )
+            .map(Some),
+            // `with_extra` filters a subset of `default`, so this is unreachable
+            // for validated data and retained only as an invariant guard.
+            (None, Some(_)) => Err(InvalidData::Overflow),
+        }
+    }
+
+    fn remaining_for_rules(
+        used_times: &[UsedTimeItem],
+        rules: &[&TimeLimitRule],
+        assume_maximal_extra_time: bool,
+        first_day_of_week_as_epoch_day: i64,
+        day_of_week: i32,
+    ) -> Result<Option<u64>, InvalidData> {
+        rules
+            .iter()
+            .filter(|rule| !assume_maximal_extra_time || rule.apply_to_extra_time_usage)
+            .map(|rule| {
+                let used = get_used_time(
+                    used_times,
+                    rule,
+                    first_day_of_week_as_epoch_day,
+                    if rule.per_day {
+                        Some(day_of_week)
+                    } else {
+                        None
+                    },
+                )?;
+                Ok(rule.maximum_time_ms.saturating_sub(used))
+            })
+            .try_fold(None, |minimum: Option<u64>, remaining| {
+                let remaining = remaining?;
+                Ok(Some(
+                    minimum.map_or(remaining, |value| value.min(remaining)),
+                ))
+            })
+    }
+
+    fn checked_minute_range(start: i32, end: i32) -> Result<(u16, u16), InvalidData> {
+        if !(MINUTE_OF_DAY_MIN..=MINUTE_OF_DAY_MAX).contains(&start)
+            || !(MINUTE_OF_DAY_MIN..=MINUTE_OF_DAY_MAX).contains(&end)
+            || start > end
+        {
+            return Err(InvalidData::MinuteOfDay);
+        }
+        Ok((start as u16, end as u16))
+    }
+
+    fn validate_day_and_minute(day_of_week: i32, minute_of_day: i32) -> Result<(), InvalidData> {
+        if !(0..=6).contains(&day_of_week) {
+            return Err(InvalidData::DayOfWeek);
+        }
+        if !(MINUTE_OF_DAY_MIN..=MINUTE_OF_DAY_MAX).contains(&minute_of_day) {
+            return Err(InvalidData::MinuteOfDay);
+        }
+        Ok(())
+    }
+
+    fn checked_week_start(first_day: i64) -> Result<i32, InvalidData> {
+        let first_day = i32::try_from(first_day)
+            .ok()
+            .filter(|day| *day >= 0)
+            .ok_or(InvalidData::DayOfEpoch)?;
+        first_day.checked_add(6).ok_or(InvalidData::Overflow)?;
+        Ok(first_day)
+    }
+}
+
+/// Private fields and a single constructor prevent invented protection/data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    enforcement_level: EnforcementLevel,
+    health: Health,
+    remaining_time: Option<RemainingTime>,
+    active_category: Option<String>,
+    policy_age_seconds: Option<u64>,
+}
+
+impl Status {
+    pub fn local_observe() -> Self {
+        Self {
+            enforcement_level: EnforcementLevel::Observe,
+            health: Health::NotConfigured,
+            remaining_time: None,
+            active_category: None,
+            policy_age_seconds: None,
+        }
+    }
+
+    pub fn enforcement_level(&self) -> EnforcementLevel {
+        self.enforcement_level
+    }
+
+    pub fn health(&self) -> Health {
+        self.health
+    }
+
+    pub fn remaining_time(&self) -> Option<RemainingTime> {
+        self.remaining_time
+    }
+
+    pub fn active_category(&self) -> Option<&str> {
+        self.active_category.as_deref()
+    }
+
+    pub fn policy_age_seconds(&self) -> Option<u64> {
+        self.policy_age_seconds
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_status_cannot_claim_protection_or_measurements() {
+        let status = Status::local_observe();
+        assert_eq!(status.enforcement_level(), EnforcementLevel::Observe);
+        assert_eq!(status.health(), Health::NotConfigured);
+        assert_eq!(status.remaining_time(), None);
+        assert_eq!(status.active_category(), None);
+        assert_eq!(status.policy_age_seconds(), None);
+        assert_eq!(status.enforcement_level().label(), "Observe only");
+        assert!(status.health().label().contains("no observer or policy"));
+    }
+
+    #[test]
+    fn unknown_unlimited_and_exhausted_are_distinct() {
+        assert_eq!(remaining_time_label(None), "Unknown");
+        assert_eq!(
+            remaining_time_label(Some(RemainingTime::Unlimited)),
+            "Unlimited"
+        );
+        assert_eq!(
+            remaining_time_label(Some(RemainingTime::LimitedSeconds(0))),
+            "0 seconds"
+        );
+    }
+
+    #[test]
+    fn remaining_time_rendering_does_not_round_or_overflow() {
+        for seconds in [1, 59, 60, u64::MAX] {
+            assert_eq!(
+                remaining_time_label(Some(RemainingTime::LimitedSeconds(seconds))),
+                format!("{seconds} seconds")
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod remaining_time_tests {
+    use super::remaining_time::*;
+
+    fn rule(
+        mask: i16,
+        max: i64,
+        start: i32,
+        end: i32,
+        per_day: bool,
+        extra: bool,
+    ) -> TimeLimitRule {
+        TimeLimitRule::new(mask, max, start, end, per_day, extra).unwrap()
+    }
+
+    fn used(day: i64, millis: i64, start: i32, end: i32) -> UsedTimeItem {
+        UsedTimeItem::new(day, millis, start, end).unwrap()
+    }
+
+    #[test]
+    fn active_windows_are_inclusive_and_unrelated_rules_mean_none() {
+        let rules = [rule(1, 100, 60, 120, false, true)];
+        for minute in [60, 120] {
+            assert!(get_remaining_time(0, minute, &[], &rules, 0, 100)
+                .unwrap()
+                .is_some());
+        }
+        assert_eq!(get_remaining_time(0, 59, &[], &rules, 0, 100), Ok(None));
+        assert_eq!(get_remaining_time(1, 60, &[], &rules, 0, 100), Ok(None));
+    }
+
+    #[test]
+    fn expiry_is_inactive_at_exact_instant_and_uncertainty_uses_lower_bound() {
+        let expiring = rule(1, 100, 0, 1_439, true, true)
+            .with_expiry(Some(1_000))
+            .unwrap();
+        let rules = [expiring];
+        assert!(get_remaining_time_at(0, 0, &[], &rules, 0, 100, 999)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            get_remaining_time_at(0, 0, &[], &rules, 0, 100, 1_000),
+            Ok(None)
+        );
+        // If trusted time spans 999..1001, the caller passes its lower bound.
+        assert!(get_remaining_time_at(0, 0, &[], &rules, 0, 100, 999)
+            .unwrap()
+            .is_some());
+        assert!(TimeLimitRule::new(1, 100, 0, 1_439, true, true)
+            .unwrap()
+            .with_expiry(Some(0))
+            .is_err());
+        assert!(TimeLimitRule::new(1, 100, 0, 1_439, true, true)
+            .unwrap()
+            .with_expiry(Some(9_007_199_254_740_992))
+            .is_err());
+    }
+
+    #[test]
+    fn selected_week_pool_uses_largest_slot_per_matching_day() {
+        let rules = [rule(0b000_0101, 100, 0, 1_439, false, true)];
+        let usage = [
+            used(100, 10, 0, 1_439),
+            used(100, 40, 0, 1_439),
+            used(102, 30, 0, 1_439),
+        ];
+        let result = get_remaining_time(0, 0, &usage, &rules, 0, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.default_ms(), 30); // 100 - max(10, 40) - 30
+    }
+
+    #[test]
+    fn per_day_rule_reads_only_the_selected_current_day() {
+        let rules = [rule(0b000_0001, 100, 0, 1_439, true, true)];
+        let usage = [used(100, 80, 0, 1_439), used(101, 30, 0, 1_439)];
+        let result = get_remaining_time(0, 0, &usage, &rules, 0, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.default_ms(), 20);
+    }
+
+    #[test]
+    fn overlapping_active_rules_take_the_most_restrictive_remaining_time() {
+        let rules = [
+            rule(1, 100, 0, 1_439, false, true),
+            rule(1, 40, 0, 1_439, false, true),
+        ];
+        let result = get_remaining_time(0, 100, &[used(100, 10, 0, 1_439)], &rules, 0, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.default_ms(), 30);
+    }
+
+    #[test]
+    fn extra_time_follows_android_rule_filtering() {
+        let limited_extra = [
+            rule(1, 100, 0, 1_439, false, false),
+            rule(1, 160, 0, 1_439, false, true),
+        ];
+        let result = get_remaining_time(0, 0, &[used(100, 100, 0, 1_439)], &limited_extra, 99, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (result.default_ms(), result.including_extra_time_ms()),
+            (0, 60)
+        );
+        assert!(result.using_extra_time());
+
+        let no_extra_rule = [rule(1, 100, 0, 1_439, false, false)];
+        let result = get_remaining_time(0, 0, &[used(100, 100, 0, 1_439)], &no_extra_rule, 25, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (result.default_ms(), result.including_extra_time_ms()),
+            (0, 25)
+        );
+    }
+
+    #[test]
+    fn invalid_or_partially_overlapping_input_is_rejected_or_ignored() {
+        assert_eq!(
+            TimeLimitRule::new(128, 1, 0, 0, false, false),
+            Err(InvalidData::DayMask)
+        );
+        assert_eq!(UsedTimeItem::new(0, -1, 0, 0), Err(InvalidData::UsedTime));
+        let rules = [rule(1, 100, 60, 120, false, true)];
+        let result = get_remaining_time(0, 60, &[used(100, 1, 59, 60)], &rules, 0, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.default_ms(), 100);
+    }
+}
