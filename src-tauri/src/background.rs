@@ -35,15 +35,65 @@ const IPC_READ_SLICE: Duration = Duration::from_millis(100);
 const SESSION_TICK_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_DEFERRED_INVENTORY_OBSERVATIONS: usize = 128;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InventoryBinding {
+    identity: String,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct InventoryCaptureBinding {
+    current: Option<InventoryBinding>,
+    generation: u64,
+}
+
+impl InventoryCaptureBinding {
+    fn update(&mut self, identity: Option<String>) {
+        if self.current.as_ref().map(|binding| &binding.identity) == identity.as_ref() {
+            return;
+        }
+        self.generation = match self.generation.checked_add(1) {
+            Some(generation) => generation,
+            None => {
+                self.current = None;
+                return;
+            }
+        };
+        self.current = identity.map(|identity| InventoryBinding {
+            identity,
+            generation: self.generation,
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoundInventoryObservation {
+    binding: InventoryBinding,
+    app: timelimit_protocol::ObservedDesktopApp,
+}
+
 #[derive(Default)]
 struct InventoryObservationQueue {
+    binding: Option<InventoryBinding>,
     last_seen: Option<timelimit_protocol::ObservedDesktopApp>,
     seen_ids: HashSet<String>,
     deferred: VecDeque<timelimit_protocol::ObservedDesktopApp>,
 }
 
 impl InventoryObservationQueue {
+    fn set_binding(&mut self, binding: Option<InventoryBinding>) {
+        if self.binding != binding {
+            *self = Self {
+                binding,
+                ..Self::default()
+            };
+        }
+    }
+
     fn observe(&mut self, observation: Option<timelimit_protocol::ObservedDesktopApp>) {
+        if self.binding.is_none() {
+            return;
+        }
         let Some(observation) = observation else {
             self.last_seen = None;
             return;
@@ -76,7 +126,7 @@ impl InventoryObservationQueue {
         }
         if self.seen_ids.len() >= MAX_DEFERRED_INVENTORY_OBSERVATIONS {
             // The service supports at most 128 unique app identities. This
-            // explicit lifetime cap rejects later unseen identities.
+            // per-binding cap rejects later unseen identities.
             self.last_seen = Some(observation);
             return;
         }
@@ -90,9 +140,18 @@ impl InventoryObservationQueue {
         self.deferred.push_back(observation);
     }
 
-    fn flush(&mut self, sender: &mpsc::SyncSender<timelimit_protocol::ObservedDesktopApp>) {
+    fn flush(&mut self, sender: &mpsc::SyncSender<BoundInventoryObservation>) {
+        let Some(binding) = self.binding.as_ref() else {
+            return;
+        };
         while let Some(observation) = self.deferred.front().cloned() {
-            if sender.try_send(observation).is_err() {
+            if sender
+                .try_send(BoundInventoryObservation {
+                    binding: binding.clone(),
+                    app: observation,
+                })
+                .is_err()
+            {
                 break;
             }
             self.deferred.pop_front();
@@ -572,12 +631,14 @@ pub(super) async fn sync_server_status(client: State<'_, Client>) -> Result<Valu
     invoke(client, Request::Sync {}).await
 }
 
-fn reload(server: &ServerState) -> Result<(), &'static str> {
-    server
-        .connection
-        .lock()
-        .map_err(|_| UNAVAILABLE)?
-        .reload_enrollment();
+fn reload(server: &ServerState, store: &LocalStoreState) -> Result<(), &'static str> {
+    let mut connection = server.connection.lock().map_err(|_| UNAVAILABLE)?;
+    let mut guard = store.store.lock().map_err(|_| UNAVAILABLE)?;
+    let local_store = guard.as_mut().ok_or(UNAVAILABLE)?;
+    connection
+        .resume_revocation(local_store)
+        .map_err(|_| UNAVAILABLE)?;
+    connection.reload_enrollment();
     Ok(())
 }
 
@@ -687,7 +748,9 @@ fn response(
     observer: &ObserverMailbox,
     policy: &PolicyMailboxHandle,
     refresh_gate: &mut PolicyRefreshGate,
+    inventory_refresh_succeeded: &mut bool,
 ) -> Result<Value, &'static str> {
+    *inventory_refresh_succeeded = false;
     let read_only = matches!(
         &request,
         Request::Status {}
@@ -708,7 +771,7 @@ fn response(
     if matches!(&request, Request::Register { .. }) {
         refresh_gate.fail();
     }
-    if reload(server).is_err() {
+    if reload(server, store).is_err() {
         refresh_gate.fail();
         policy.invalidate();
         return Err(UNAVAILABLE);
@@ -721,6 +784,7 @@ fn response(
             return Err(UNAVAILABLE);
         }
     }
+    *inventory_refresh_succeeded = !matches!(&request, Request::Sync {} | Request::Register { .. });
     if matches!(&request, Request::Register { .. })
         && server
             .connection
@@ -761,6 +825,7 @@ fn response(
             let outcome =
                 register_with_policy_refresh(server, &server_url, &register_token, &device_name)?;
             refresh_gate.record_pull(server, outcome.pull_succeeded);
+            *inventory_refresh_succeeded = outcome.pull_succeeded;
             serde_json::to_value(outcome.status)
         }
         Request::Sync {} => {
@@ -771,6 +836,8 @@ fn response(
                     return Err(error);
                 }
             };
+            *inventory_refresh_succeeded =
+                outcome.pull_succeeded && !fatal_capability_failure(outcome.capability_error);
             let binding = runtime_policy_binding(server).ok().flatten();
             let retained = apply_policy_refresh_result(
                 refresh_gate,
@@ -885,6 +952,8 @@ fn service() -> Result<(), &'static str> {
     let policy = PolicyMailboxHandle::new();
     let (usage_sender, usage_receiver) = mpsc::sync_channel(1);
     let (inventory_sender, inventory_receiver) = mpsc::sync_channel(8);
+    let inventory_binding = Arc::new(Mutex::new(InventoryCaptureBinding::default()));
+    let worker_inventory_binding = Arc::clone(&inventory_binding);
     let worker_observer = observer.clone();
     let worker_policy = policy.clone();
     let worker_directory = directory.clone();
@@ -901,6 +970,7 @@ fn service() -> Result<(), &'static str> {
                 worker_policy,
                 usage_receiver,
                 inventory_receiver,
+                worker_inventory_binding,
             )
         })
         .map_err(|_| UNAVAILABLE)?;
@@ -924,9 +994,17 @@ fn service() -> Result<(), &'static str> {
     let mut next_observation = Instant::now();
     while !worker.is_finished() {
         let tick_started = Instant::now();
-        inventory_observations.flush(&inventory_sender);
+        if let Ok(binding) = inventory_binding.lock() {
+            inventory_observations.set_binding(binding.current.clone());
+            inventory_observations.flush(&inventory_sender);
+        }
         session_notifications.run_loop_turn();
         if Instant::now() >= next_observation {
+            // Hold the generation lock across capture so a registration cannot
+            // relabel an observation taken before the binding transition.
+            let binding = inventory_binding.lock().ok();
+            inventory_observations
+                .set_binding(binding.as_ref().and_then(|binding| binding.current.clone()));
             // AppKit capture and the retained target stay on this main thread.
             current_observation =
                 observer_transition(observe_foreground_app(&session_notifications));
@@ -1165,7 +1243,8 @@ fn worker_service(
     observer: ObserverMailbox,
     policy: PolicyMailboxHandle,
     usage_receiver: mpsc::Receiver<UsageCommit>,
-    inventory_receiver: mpsc::Receiver<timelimit_protocol::ObservedDesktopApp>,
+    inventory_receiver: mpsc::Receiver<BoundInventoryObservation>,
+    inventory_binding: Arc<Mutex<InventoryCaptureBinding>>,
 ) -> Result<(), &'static str> {
     let socket = runtime.join("control.sock");
     match fs::remove_file(&socket) {
@@ -1178,39 +1257,68 @@ fn worker_service(
     let store = initialize_local_store_at(Some(directory));
     let server = initialize_server_state_at(Some(directory), Arc::clone(&store.store));
     let observed_apps = super::enrollment::observed_app_storage();
-    let mut pending_inventory_observations = std::collections::VecDeque::new();
+    let mut pending_inventory_observations = VecDeque::new();
     let mut refresh_gate = PolicyRefreshGate::default();
+    let mut inventory_ready = false;
     if let Ok(binding) = runtime_policy_binding(&server) {
-        refresh_gate.observe_binding(binding);
+        inventory_ready = true;
+        refresh_gate.observe_binding(binding.clone());
+        if let Ok(mut capture) = inventory_binding.lock() {
+            capture.update(binding);
+        }
     }
     let mut next_sync = Instant::now();
     // The sole I/O owner completes requests and sync inline, preserving the
     // durable outbox's ordering even when IPC waits behind network work.
     loop {
-        let mut new_observations = Vec::new();
-        while new_observations.len() + pending_inventory_observations.len()
-            < timelimit_protocol::MAX_DESKTOP_INVENTORY_APPS
-        {
-            match inventory_receiver.try_recv() {
-                Ok(observation) => new_observations.push(observation),
-                Err(_) => break,
+        let current = match runtime_policy_binding(&server) {
+            Ok(binding) if inventory_ready => {
+                if let Ok(mut capture) = inventory_binding.lock() {
+                    capture.update(binding);
+                    capture.current.clone()
+                } else {
+                    None
+                }
             }
-        }
-        for observation in new_observations {
-            if !pending_inventory_observations.contains(&observation) {
-                pending_inventory_observations.push_back(observation);
+            _ => {
+                inventory_ready = false;
+                if let Ok(mut capture) = inventory_binding.lock() {
+                    capture.update(None);
+                }
+                None
             }
-        }
+        };
+        collect_inventory_observations(
+            &inventory_receiver,
+            &mut pending_inventory_observations,
+            current.as_ref(),
+        );
         if let Some(observation) = pending_inventory_observations.front().cloned() {
-            if let Some(binding) = runtime_policy_binding(&server).ok().flatten() {
+            // Protected storage can change independently of the worker. Recheck
+            // it immediately before persistence rather than trusting a cached
+            // enrollment until the next periodic sync.
+            let refreshed = reload(&server, &store)
+                .ok()
+                .and_then(|()| runtime_policy_binding(&server).ok())
+                .flatten();
+            let still_current = if let Ok(mut capture) = inventory_binding.lock() {
+                capture.update(refreshed);
+                capture.current.as_ref() == Some(&observation.binding)
+            } else {
+                false
+            };
+            if !still_current {
+                pending_inventory_observations.clear();
+            } else {
+                let binding = &observation.binding.identity;
                 match super::enrollment::record_observed_app(
                     observed_apps.as_ref(),
-                    &binding,
-                    observation,
+                    binding,
+                    observation.app,
                 ) {
                     Ok(apps) => {
                         pending_inventory_observations.pop_front();
-                        push_observed_inventory(&server, &store, &binding, &apps);
+                        push_observed_inventory(&server, &store, &policy, binding, &apps);
                     }
                     Err(super::enrollment::RecordObservedAppError::InvalidOrOverLimit) => {
                         pending_inventory_observations.pop_front();
@@ -1259,6 +1367,12 @@ fn worker_service(
                         read_frame_until::<Request>(&mut stream, Instant::now() + IPC_FRAME_TIMEOUT)
                     {
                         let shutdown = matches!(request, Request::Shutdown {});
+                        if matches!(request, Request::Register { .. }) {
+                            if let Ok(mut capture) = inventory_binding.lock() {
+                                capture.update(None);
+                            }
+                        }
+                        let mut inventory_refresh_succeeded = false;
                         let result = response(
                             request,
                             &server,
@@ -1266,10 +1380,20 @@ fn worker_service(
                             &observer,
                             &policy,
                             &mut refresh_gate,
+                            &mut inventory_refresh_succeeded,
                         );
+                        inventory_ready =
+                            result.is_ok() && inventory_refresh_succeeded && !shutdown;
                         if shutdown {
                             refresh_gate.fail();
                             policy.invalidate();
+                        }
+                        if let Ok(mut capture) = inventory_binding.lock() {
+                            capture.update(if inventory_ready {
+                                runtime_policy_binding(&server).ok().flatten()
+                            } else {
+                                None
+                            });
                         }
                         let _ = write_frame(&mut stream, &result);
                         if shutdown {
@@ -1288,15 +1412,29 @@ fn worker_service(
                 None
             };
             let mut retained_after_network_failure = false;
+            let mut inventory_refresh_succeeded = false;
+            let mut inventory_binding_refreshed = false;
             policy.invalidate();
-            if reload(&server).is_ok() {
+            if reload(&server, &store).is_ok() {
                 if let Ok(binding) = runtime_policy_binding(&server) {
-                    refresh_gate.observe_binding(binding);
+                    inventory_binding_refreshed = true;
+                    refresh_gate.observe_binding(binding.clone());
+                    if inventory_ready {
+                        if let Ok(mut capture) = inventory_binding.lock() {
+                            capture.update(binding);
+                        }
+                    }
                 } else {
                     refresh_gate.fail();
+                    if let Ok(mut capture) = inventory_binding.lock() {
+                        capture.update(None);
+                    }
                 }
                 match sync_with_policy_refresh(&server) {
                     Ok(outcome) => {
+                        inventory_refresh_succeeded = inventory_binding_refreshed
+                            && outcome.pull_succeeded
+                            && !fatal_capability_failure(outcome.capability_error);
                         let binding = runtime_policy_binding(&server).ok().flatten();
                         retained_after_network_failure = apply_policy_refresh_result(
                             &mut refresh_gate,
@@ -1313,6 +1451,14 @@ fn worker_service(
             } else {
                 refresh_gate.fail();
             }
+            inventory_ready = inventory_refresh_succeeded;
+            if let Ok(mut capture) = inventory_binding.lock() {
+                capture.update(if inventory_ready {
+                    runtime_policy_binding(&server).ok().flatten()
+                } else {
+                    None
+                });
+            }
             if !retained_after_network_failure {
                 policy.publish(if refresh_gate.successful_policy_refresh {
                     capture_policy_inputs(&server, &store, false)
@@ -1321,9 +1467,11 @@ fn worker_service(
                 });
             }
             next_sync = Instant::now() + BACKGROUND_SYNC_INTERVAL;
-            if let Some(binding) = runtime_policy_binding(&server).ok().flatten() {
-                if let Ok(apps) = observed_apps.load(&binding) {
-                    push_observed_inventory(&server, &store, &binding, &apps);
+            if inventory_ready {
+                if let Some(binding) = runtime_policy_binding(&server).ok().flatten() {
+                    if let Ok(apps) = observed_apps.load(&binding) {
+                        push_observed_inventory(&server, &store, &policy, &binding, &apps);
+                    }
                 }
             }
         }
@@ -1332,9 +1480,30 @@ fn worker_service(
     Ok(())
 }
 
+fn collect_inventory_observations(
+    receiver: &mpsc::Receiver<BoundInventoryObservation>,
+    pending: &mut VecDeque<BoundInventoryObservation>,
+    current: Option<&InventoryBinding>,
+) {
+    pending.retain(|observation| Some(&observation.binding) == current);
+    while pending.len() < timelimit_protocol::MAX_DESKTOP_INVENTORY_APPS {
+        let Ok(observation) = receiver.try_recv() else {
+            break;
+        };
+        if Some(&observation.binding) == current
+            && !pending
+                .iter()
+                .any(|entry| entry.app.canonical_id == observation.app.canonical_id)
+        {
+            pending.push_back(observation);
+        }
+    }
+}
+
 fn push_observed_inventory(
     server: &ServerState,
     store: &LocalStoreState,
+    policy: &PolicyMailboxHandle,
     binding: &str,
     apps: &[timelimit_protocol::ObservedDesktopApp],
 ) {
@@ -1355,12 +1524,20 @@ fn push_observed_inventory(
     let Ok(transport) = HttpTransport::new() else {
         return;
     };
-    let _ = connection.push_desktop_inventory_snapshot(
+    // A push can discover removal. Suspend policy until its outcome is known.
+    let retained = policy.snapshot().1;
+    policy.invalidate();
+    let result = connection.push_desktop_inventory_snapshot(
         &transport,
         local_store,
         &encryptor,
         apps.to_vec(),
     );
+    if result == Err(timelimit_protocol::Error::DeviceRemoved) {
+        let _ = connection.resume_revocation(local_store);
+    } else {
+        policy.restore_if_current_binding(retained, connection.policy_enrollment_binding());
+    }
 }
 
 fn installed_executable(path: &Path, home: &Path) -> Result<PathBuf, &'static str> {
@@ -1515,6 +1692,20 @@ mod tests {
     use std::io::Cursor;
     use std::sync::mpsc;
 
+    fn test_binding(identity: &str, generation: u64) -> InventoryBinding {
+        InventoryBinding {
+            identity: identity.into(),
+            generation,
+        }
+    }
+
+    fn bound_app(identity: &str, generation: u64, id: &str) -> BoundInventoryObservation {
+        BoundInventoryObservation {
+            binding: test_binding(identity, generation),
+            app: observed_app(id),
+        }
+    }
+
     fn observed_app(id: &str) -> timelimit_protocol::ObservedDesktopApp {
         timelimit_protocol::ObservedDesktopApp {
             canonical_id: id.into(),
@@ -1525,8 +1716,11 @@ mod tests {
     #[test]
     fn deferred_inventory_keeps_b_when_channel_is_full_before_foreground_returns_to_a() {
         let (sender, receiver) = mpsc::sync_channel(1);
-        sender.try_send(observed_app("com.example.filler")).unwrap();
+        sender
+            .try_send(bound_app("a", 1, "com.example.filler"))
+            .unwrap();
         let mut queue = InventoryObservationQueue::default();
+        queue.set_binding(Some(test_binding("a", 1)));
 
         queue.observe(Some(observed_app("com.example.b")));
         queue.flush(&sender);
@@ -1536,18 +1730,25 @@ mod tests {
 
         assert_eq!(
             receiver.try_recv().unwrap(),
-            observed_app("com.example.filler")
+            bound_app("a", 1, "com.example.filler")
         );
         queue.flush(&sender);
-        assert_eq!(receiver.try_recv().unwrap(), observed_app("com.example.b"));
+        assert_eq!(
+            receiver.try_recv().unwrap().app,
+            observed_app("com.example.b")
+        );
         queue.flush(&sender);
-        assert_eq!(receiver.try_recv().unwrap(), observed_app("com.example.a"));
+        assert_eq!(
+            receiver.try_recv().unwrap().app,
+            observed_app("com.example.a")
+        );
         assert!(queue.deferred.is_empty());
     }
 
     #[test]
-    fn lifetime_unique_app_cap_survives_flush_and_rejects_only_new_ids_after_128() {
+    fn per_binding_unique_app_cap_survives_flush_and_rejects_only_new_ids_after_128() {
         let mut queue = InventoryObservationQueue::default();
+        queue.set_binding(Some(test_binding("a", 1)));
         for index in 0..MAX_DEFERRED_INVENTORY_OBSERVATIONS {
             queue.observe(Some(observed_app(&format!("com.example.app{index}"))));
         }
@@ -1563,7 +1764,7 @@ mod tests {
         assert_eq!(queue.seen_ids.len(), MAX_DEFERRED_INVENTORY_OBSERVATIONS);
         for index in 0..8 {
             assert_eq!(
-                receiver.try_recv().unwrap(),
+                receiver.try_recv().unwrap().app,
                 observed_app(&format!("com.example.app{index}"))
             );
         }
@@ -1588,6 +1789,7 @@ mod tests {
     #[test]
     fn repeated_bundle_ids_do_not_consume_deferred_slots() {
         let mut queue = InventoryObservationQueue::default();
+        queue.set_binding(Some(test_binding("a", 1)));
         queue.observe(Some(observed_app("com.example.a")));
         queue.observe(Some(observed_app("com.example.b")));
         queue.observe(Some(observed_app("com.example.a")));
@@ -1603,6 +1805,72 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["com.example.a", "com.example.b"]
         );
+    }
+
+    #[test]
+    fn inventory_discards_unbound_and_old_generation_across_channel_and_pending() {
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let mut capture = InventoryCaptureBinding::default();
+        let mut queue = InventoryObservationQueue::default();
+        let mut pending = VecDeque::new();
+
+        queue.observe(Some(observed_app("pre-enrollment")));
+        queue.flush(&sender);
+        assert!(receiver.try_recv().is_err());
+
+        capture.update(Some("a".into()));
+        queue.set_binding(capture.current.clone());
+        queue.observe(Some(observed_app("a-pending")));
+        queue.flush(&sender);
+        collect_inventory_observations(&receiver, &mut pending, capture.current.as_ref());
+        queue.observe(Some(observed_app("a-channel")));
+        queue.flush(&sender);
+        queue.observe(Some(observed_app("a-deferred")));
+
+        capture.update(None);
+        capture.update(Some("b".into()));
+        queue.set_binding(capture.current.clone());
+        queue.observe(Some(observed_app("b")));
+        queue.flush(&sender);
+        collect_inventory_observations(&receiver, &mut pending, capture.current.as_ref());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].app, observed_app("b"));
+
+        sender
+            .try_send(bound_app(
+                "b",
+                capture.current.as_ref().unwrap().generation,
+                "late",
+            ))
+            .unwrap();
+        capture.update(None);
+        collect_inventory_observations(&receiver, &mut pending, capture.current.as_ref());
+        assert!(pending.is_empty());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn inventory_same_binding_retains_queue_and_new_generation_resets_dedup_and_cap() {
+        let mut capture = InventoryCaptureBinding::default();
+        capture.update(Some("a".into()));
+        let mut queue = InventoryObservationQueue::default();
+        queue.set_binding(capture.current.clone());
+        for index in 0..MAX_DEFERRED_INVENTORY_OBSERVATIONS {
+            queue.observe(Some(observed_app(&format!("app{index}"))));
+        }
+        capture.update(Some("a".into()));
+        queue.set_binding(capture.current.clone());
+        assert_eq!(queue.deferred.len(), MAX_DEFERRED_INVENTORY_OBSERVATIONS);
+        queue.observe(Some(observed_app("overflow")));
+        assert_eq!(queue.seen_ids.len(), MAX_DEFERRED_INVENTORY_OBSERVATIONS);
+
+        capture.update(None);
+        capture.update(Some("a".into()));
+        queue.set_binding(capture.current.clone());
+        queue.observe(Some(observed_app("app0")));
+        queue.observe(Some(observed_app("overflow")));
+        assert_eq!(queue.deferred.len(), 2);
+        assert_eq!(queue.seen_ids.len(), 2);
     }
 
     #[test]
