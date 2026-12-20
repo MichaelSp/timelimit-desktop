@@ -10,7 +10,9 @@
   <body>
     <main>
       <h1>TimeLimit Desktop</h1>
-      <form id="setup">
+      <p id="connection-message" role="status"></p>
+      <button id="connection-retry" type="button" hidden>Try again</button>
+      <form id="setup" hidden>
         <fieldset id="setup-fields">
           <legend>Connect device</legend>
           <label for="server-url">Server base URL (HTTPS)</label>
@@ -21,7 +23,16 @@
           <input id="register-token" name="registerToken" type="password" autocomplete="off" maxlength="256" required>
           <button type="submit">Connect</button>
         </fieldset>
+        <p id="setup-error" role="alert"></p>
       </form>
+      <section id="dashboard" aria-labelledby="dashboard-title" hidden>
+        <div class="dashboard-heading">
+          <h2 id="dashboard-title">Categories</h2>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+        <p id="dashboard-message" role="status"></p>
+        <ul id="category-list" class="category-list"></ul>
+      </section>
       <footer>Closing this window hides it. Use the tray menu to reopen or quit.</footer>
     </main>
   </body>

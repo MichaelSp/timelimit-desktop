@@ -13,4 +13,12 @@ fieldset { display: grid; gap: .6rem; border: 1px solid #a6b0ba; border-radius: 
 input, button { font: inherit; padding: .6rem; min-width: 0; }
 button { cursor: pointer; }
 button:disabled { cursor: default; }
+.dashboard-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.dashboard-heading h2 { margin: 1rem 0; }
+.category-list { list-style: none; margin: 0 0 1.5rem; padding: 0; display: grid; gap: .75rem; }
+.category-list li { padding: 1rem; background: white; border-radius: .5rem; overflow-wrap: anywhere; }
+.category-list h3 { margin: 0 0 .4rem; font-size: 1rem; }
+.category-list p { margin: 0; color: #455568; }
+#setup-error, #connection-message, #dashboard-message { overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
 @media (max-width: 400px) { main { padding: 1rem; } dl { grid-template-columns: 1fr; gap: .4rem; } dd { margin-bottom: .5rem; } }

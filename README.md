@@ -7,9 +7,7 @@ checks, encrypted desktop inventory transport, and a same-user helper that
 survives closing the window. The Android parent can decrypt and manage typed
 desktop app assignments.
 
-This is not an MVP release. The local tray/window is not a health dashboard.
-The macOS helper connects foreground observations to policy evaluation, usage
-accounting, durable upload, and system-warning scheduling, but production
+This is not an MVP release. The local window shows per-category used and remaining time for registered devices; it is not a health dashboard. The macOS helper connects foreground observations to policy evaluation, usage accounting, durable upload, and system-warning scheduling, but production
 eligibility stays closed because the public-API lock state is unknown. Policy-
 triggered process termination is not wired: current process-signature evidence
 cannot safely exclude same-PID `exec` races or bind identity to termination.
@@ -62,6 +60,17 @@ cargo check --manifest-path src-tauri/Cargo.toml
 The pure Rust workspace excludes the native shell. Store tests use bundled
 SQLite; a C compiler may be needed. The shell has its own Cargo manifest and
 lockfile.
+
+## Repository automation
+
+Pull requests and pushes to `main` run Rust formatting, tests and Clippy, UI
+type-check/build, native shell tests on Linux/macOS/Windows, and workflow lint.
+CodeQL scans Rust, TypeScript, and Actions workflows. Renovate is configured for
+weekly Cargo, npm, Bun, and Actions updates; its GitHub App must be enabled for
+the repository. Release Drafter keeps an unreleased draft and derives SemVer
+bumps from Conventional Commit messages (`!` breaking change, `feat` minor,
+`fix`/`perf` patch). A weekly workflow publishes the draft only when commits
+exist since the last release.
 
 Manual native check: launch the app, enroll only with a parent-issued code,
 confirm unavailable or unknown values stay explicit, close/reopen through the

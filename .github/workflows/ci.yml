@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: CI / core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: init.defaultObjectFormat
+          GIT_CONFIG_VALUE_0: sha256
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+      - name: Test Rust workspace
+        run: cargo test --workspace
+      - name: Lint Rust workspace
+        run: cargo clippy --workspace --all-targets
+
+  ui:
+    name: CI / ui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: init.defaultObjectFormat
+          GIT_CONFIG_VALUE_0: sha256
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+      - name: Check UI types
+        working-directory: ui
+        run: npm run check
+      - name: Build UI
+        working-directory: ui
+        run: npm run build
+
+  native:
+    name: CI / native (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: init.defaultObjectFormat
+          GIT_CONFIG_VALUE_0: sha256
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install UI dependencies for native tests
+        working-directory: ui
+        run: npm ci
+      - name: Build UI for native tests
+        working-directory: ui
+        run: npm run build
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - name: Check native formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+      - name: Test native shell
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Lint native shell
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+
+  workflow-lint:
+    name: CI / workflow lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: init.defaultObjectFormat
+          GIT_CONFIG_VALUE_0: sha256
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - name: Lint GitHub Actions workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+      - name: Validate Renovate configuration
+        run: npx --yes --package renovate@45 -- renovate-config-validator --strict
+      - name: Validate conventional pull request title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if [[ ! "$PR_TITLE" =~ ^[a-z][a-z0-9-]*(\([[:alnum:]./_-]+\))?(!)?:[[:space:]]+.+$ ]]; then
+            echo "Pull request title must use Conventional Commits syntax."
+            exit 1
+          fi
+
+  required:
+    name: CI / required
+    if: always()
+    needs: [core, ui, native, workflow-lint]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all CI jobs to pass
+        env:
+          CORE_RESULT: ${{ needs.core.result }}
+          UI_RESULT: ${{ needs.ui.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+          WORKFLOW_LINT_RESULT: ${{ needs.workflow-lint.result }}
+        run: |
+          test "$CORE_RESULT" = success
+          test "$UI_RESULT" = success
+          test "$NATIVE_RESULT" = success
+          test "$WORKFLOW_LINT_RESULT" = success
