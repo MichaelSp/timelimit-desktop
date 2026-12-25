@@ -257,7 +257,15 @@ fn exact_legacy_requests_and_safe_frontend_status() {
     assert!(status.registered);
     assert!(status.last_sync_unix_seconds.is_some());
     assert!(status.limitation.contains("OS credential store"));
-    assert!(status.limitation.contains("No monitoring"));
+    assert!(status
+        .limitation
+        .contains("Foreground app identities and display names may be observed"));
+    assert!(status
+        .limitation
+        .contains("uploaded as encrypted inventory"));
+    assert!(status
+        .limitation
+        .contains("Production usage accounting and policy-triggered enforcement are not active"));
     let serialized = serde_json::to_string(&status).unwrap();
     assert!(!serialized.contains(TOKEN));
     assert!(!serialized.contains("deviceAuthToken"));
@@ -537,6 +545,7 @@ fn failed_sync_preserves_registration_and_last_success_without_leaking_error_bod
     transport.json(200, registration());
     transport.json(200, json!({"apiLevel": 9, "fullVersion": 0}));
     transport.json(401, json!({"error": TOKEN}));
+    transport.json(200, json!({"isDeviceRemoved": false}));
     let mut connection = connection();
     enroll(&mut connection, &transport).unwrap();
     connection.sync(&transport).unwrap();
@@ -551,6 +560,166 @@ fn failed_sync_preserves_registration_and_last_success_without_leaking_error_bod
     transport.json(200, json!({"apiLevel": 9, "fullVersion": 0}));
     connection.sync(&transport).unwrap();
     assert!(connection.status().last_error.is_none());
+}
+
+#[test]
+fn removal_confirmation_is_strict_and_uses_the_enrolled_token() {
+    let replies = vec![
+        Ok(HttpResponse {
+            status: 200,
+            body: br#"{"isDeviceRemoved":false}"#.to_vec(),
+        }),
+        Ok(HttpResponse {
+            status: 200,
+            body: br#"{"isDeviceRemoved":"true"}"#.to_vec(),
+        }),
+        Ok(HttpResponse {
+            status: 200,
+            body: br#"{"isDeviceRemoved":true,"isDeviceRemoved":false}"#.to_vec(),
+        }),
+        Ok(HttpResponse {
+            status: 200,
+            body: br#"{"isDeviceRemoved":true,"extra":1}"#.to_vec(),
+        }),
+        Ok(HttpResponse {
+            status: 200,
+            body: vec![b' '; MAX_RESPONSE_BYTES + 1],
+        }),
+        Ok(HttpResponse {
+            status: 401,
+            body: br#"{"isDeviceRemoved":true}"#.to_vec(),
+        }),
+        Err(Error::NetworkFailure),
+    ];
+    for reply in replies {
+        let transport = Fake::default();
+        transport.json(200, registration());
+        transport.json(401, json!({}));
+        transport.replies.borrow_mut().push_back(reply);
+        let mut connection = connection();
+        enroll(&mut connection, &transport).unwrap();
+        assert_eq!(connection.sync(&transport), Err(Error::HttpStatus));
+        assert!(connection.status().registered);
+        let requests = transport.requests.borrow();
+        assert_eq!(
+            requests[2].0.as_str(),
+            "https://example.test/prefix/sync/is-device-removed"
+        );
+        assert_eq!(requests[2].1, json!({"deviceAuthToken": TOKEN}));
+    }
+
+    let transport = Fake::default();
+    transport.json(200, registration());
+    transport.json(401, json!({}));
+    transport.json(200, json!({"isDeviceRemoved": true}));
+    let mut connection = connection();
+    enroll(&mut connection, &transport).unwrap();
+    assert_eq!(connection.sync(&transport), Err(Error::DeviceRemoved));
+    assert!(!connection.status().registered);
+    assert_eq!(
+        connection.status().credential_storage,
+        CredentialStorageStatus::Unavailable
+    );
+    connection.reload_enrollment();
+    assert!(!connection.status().registered);
+    assert_eq!(
+        connection.register(&transport, "https://example.test", "code", "name", "model"),
+        Err(Error::CredentialStorage)
+    );
+}
+
+#[test]
+fn confirmed_removal_retries_cleanup_before_reenrollment_and_restart() {
+    #[derive(Default)]
+    struct State {
+        enrollment: MemoryEnrollment,
+        pending: Option<String>,
+        fail_cleanup: bool,
+    }
+    #[derive(Clone, Default)]
+    struct Journal(std::sync::Arc<std::sync::Mutex<State>>);
+    impl EnrollmentStorage for Journal {
+        fn load(&self) -> Result<Option<RestoredEnrollment>, EnrollmentStorageError> {
+            let state = self.0.lock().unwrap();
+            if state.pending.is_some() {
+                return Err(EnrollmentStorageError);
+            }
+            state.enrollment.load()
+        }
+        fn save(
+            &self,
+            metadata: &EnrollmentMetadata,
+            credential: &str,
+        ) -> Result<EnrollmentCredential, EnrollmentStorageError> {
+            let mut state = self.0.lock().unwrap();
+            if state.pending.is_some() {
+                return Err(EnrollmentStorageError);
+            }
+            let result = state.enrollment.save(metadata, credential)?;
+            state.enrollment.restored = Some((metadata.clone(), credential.to_owned()));
+            Ok(result)
+        }
+        fn begin_revocation(&self, binding: &str) -> Result<(), EnrollmentStorageError> {
+            self.0.lock().unwrap().pending = Some(binding.to_owned());
+            Ok(())
+        }
+        fn finish_revocation(
+            &self,
+            store: &mut timelimit_store::Store,
+        ) -> Result<(), EnrollmentStorageError> {
+            let mut state = self.0.lock().unwrap();
+            if std::mem::take(&mut state.fail_cleanup) {
+                return Err(EnrollmentStorageError);
+            }
+            let binding = state.pending.as_ref().ok_or(EnrollmentStorageError)?;
+            store
+                .purge_enrollment(binding)
+                .map_err(|_| EnrollmentStorageError)?;
+            state.enrollment.restored = None;
+            state.pending = None;
+            Ok(())
+        }
+    }
+
+    let storage = Journal::default();
+    let transport = Fake::default();
+    transport.json(200, registration());
+    transport.json(401, json!({}));
+    transport.json(200, json!({"isDeviceRemoved": true}));
+    let mut connection = Connection::new(storage.clone());
+    connection
+        .register(&transport, "https://example.test", "code", "name", "model")
+        .unwrap();
+    let binding = connection.policy_enrollment_binding().unwrap().to_owned();
+    let mut store = timelimit_store::Store::new(
+        rusqlite::Connection::open_in_memory().unwrap(),
+        timelimit_store::Limits {
+            max_pending: 8,
+            max_payload_bytes: 4096,
+        },
+    )
+    .unwrap();
+    store
+        .queue_desktop_action(&binding, br#"{"type":"pending"}"#)
+        .unwrap();
+    storage.0.lock().unwrap().fail_cleanup = true;
+    assert_eq!(
+        connection.sync_with_store(&transport, &mut store),
+        Err(Error::DeviceRemoved)
+    );
+    assert!(!connection.status().registered);
+    assert!(!store.pending_desktop_actions(&binding).unwrap().is_empty());
+    assert_eq!(
+        connection.register(&transport, "https://example.test", "code", "name", "model"),
+        Err(Error::CredentialStorage)
+    );
+    assert_eq!(
+        Connection::new(storage.clone()).status().credential_storage,
+        CredentialStorageStatus::Unavailable
+    );
+    connection.resume_revocation(&mut store).unwrap();
+    assert!(store.pending_desktop_actions(&binding).unwrap().is_empty());
+    assert!(!Connection::new(storage).status().registered);
 }
 
 #[test]

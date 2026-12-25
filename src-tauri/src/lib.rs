@@ -58,6 +58,28 @@ struct ServerState {
     store: Arc<Mutex<Option<Store>>>,
 }
 
+#[cfg(not(target_os = "macos"))]
+struct RuntimeOwner {
+    // The open transaction is the cross-process lease; dropping it releases it.
+    _connection: Mutex<Connection>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn acquire_runtime_owner(directory: &std::path::Path) -> std::io::Result<RuntimeOwner> {
+    std::fs::create_dir_all(directory)?;
+    let connection =
+        Connection::open(directory.join("runtime-owner.sqlite3")).map_err(std::io::Error::other)?;
+    connection
+        .busy_timeout(Duration::ZERO)
+        .map_err(std::io::Error::other)?;
+    connection
+        .execute_batch("BEGIN EXCLUSIVE")
+        .map_err(std::io::Error::other)?;
+    Ok(RuntimeOwner {
+        _connection: Mutex::new(connection),
+    })
+}
+
 #[cfg(target_os = "macos")]
 const OBSERVER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(60);
@@ -336,6 +358,7 @@ fn register_with_policy_refresh(
         .connection
         .try_lock()
         .map_err(|_| "Server operation in progress or unavailable.")?;
+    recover_connection(&mut connection, store)?;
     let transport = HttpTransport::new().map_err(|e| e.message())?;
     let model = format!("TimeLimit Desktop prototype ({})", std::env::consts::OS);
     connection
@@ -348,6 +371,14 @@ fn register_with_policy_refresh(
         .ok_or("Local policy storage unavailable.")?
         .to_owned();
     let sync_result = sync_with_durable_requests(&mut connection, &transport, &store);
+    if matches!(sync_result, Err(timelimit_protocol::Error::DeviceRemoved)) {
+        return Ok(PolicyRefreshOutcome {
+            status: connection.status(),
+            pull_succeeded: false,
+            transient_network_failure: false,
+            capability_error: Some(timelimit_protocol::Error::DeviceRemoved),
+        });
+    }
     let trusted_clock_available = connection.trusted_clock().is_some();
     let pull_succeeded = policy_pull_usable(sync_result.is_ok(), trusted_clock_available);
     match sync_result {
@@ -365,8 +396,23 @@ fn register_with_policy_refresh(
     }
     // This has no inventory/key material. It records the server-side
     // desktop capability required before a later encrypted upload.
-    register_desktop_capability(&mut connection, &transport, &store)
-        .map_err(|_| "Desktop capability registration failed.")?;
+    let capability_error = register_desktop_capability(&mut connection, &transport, &store).err();
+    if capability_error == Some(timelimit_protocol::Error::DeviceRemoved) {
+        if let Ok(mut guard) = store.lock() {
+            if let Some(local_store) = guard.as_mut() {
+                let _ = connection.resume_revocation(local_store);
+            }
+        }
+        return Ok(PolicyRefreshOutcome {
+            status: connection.status(),
+            pull_succeeded: false,
+            transient_network_failure: false,
+            capability_error,
+        });
+    }
+    if capability_error.is_some() {
+        return Err("Desktop capability registration failed.");
+    }
     Ok(PolicyRefreshOutcome {
         status: connection.status(),
         pull_succeeded,
@@ -400,12 +446,21 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
         .connection
         .try_lock()
         .map_err(|_| "Server operation in progress or unavailable.")?;
+    recover_connection(&mut connection, store)?;
     let transport = HttpTransport::new().map_err(|e| e.message())?;
     let binding = connection
         .policy_enrollment_binding()
         .ok_or("Local policy storage unavailable.")?
         .to_owned();
     let sync_result = sync_with_durable_requests(&mut connection, &transport, &store);
+    if matches!(sync_result, Err(timelimit_protocol::Error::DeviceRemoved)) {
+        return Ok(PolicyRefreshOutcome {
+            status: connection.status(),
+            pull_succeeded: false,
+            transient_network_failure: false,
+            capability_error: Some(timelimit_protocol::Error::DeviceRemoved),
+        });
+    }
     let trusted_clock_available = connection.trusted_clock().is_some();
     let pull_succeeded = policy_pull_usable(sync_result.is_ok(), trusted_clock_available);
     let transient_network_failure =
@@ -424,12 +479,40 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
         Err(_) => {}
     }
     let capability_error = register_desktop_capability(&mut connection, &transport, &store).err();
+    if capability_error == Some(timelimit_protocol::Error::DeviceRemoved) {
+        if let Ok(mut guard) = store.lock() {
+            if let Some(local_store) = guard.as_mut() {
+                let _ = connection.resume_revocation(local_store);
+            }
+        }
+        return Ok(PolicyRefreshOutcome {
+            status: connection.status(),
+            pull_succeeded: false,
+            transient_network_failure: false,
+            capability_error,
+        });
+    }
     Ok(PolicyRefreshOutcome {
         status: connection.status(),
         pull_succeeded,
         transient_network_failure,
         capability_error,
     })
+}
+
+fn recover_connection(
+    connection: &mut ServerConnection<Box<dyn EnrollmentStorage>>,
+    store: &Arc<Mutex<Option<Store>>>,
+) -> Result<(), &'static str> {
+    let mut guard = store
+        .lock()
+        .map_err(|_| "Local policy storage unavailable.")?;
+    let store = guard.as_mut().ok_or("Local policy storage unavailable.")?;
+    connection
+        .resume_revocation(store)
+        .map_err(|_| "Local cleanup unavailable.")?;
+    connection.reload_enrollment();
+    Ok(())
 }
 
 fn sync_with_durable_requests(
@@ -463,7 +546,12 @@ fn register_desktop_capability(
     connection.register_desktop_capability(transport, store)?;
     // Publication is gated by the successful full pull observation held
     // privately by the protocol layer. This adds no webview status fields.
-    let _ = connection.publish_device_public_key(transport, store);
+    if matches!(
+        connection.publish_device_public_key(transport, store),
+        Err(timelimit_protocol::Error::DeviceRemoved)
+    ) {
+        return Err(timelimit_protocol::Error::DeviceRemoved);
+    }
     Ok(())
 }
 
@@ -672,7 +760,15 @@ fn initialize_server_state_at(
     let storage: Box<dyn EnrollmentStorage> = (|| {
         let directory = directory?;
         std::fs::create_dir_all(&directory).ok()?;
-        enrollment::NativeEnrollmentStorage::open(&directory.join("enrollment.sqlite3")).ok()
+        let storage =
+            enrollment::NativeEnrollmentStorage::open(&directory.join("enrollment.sqlite3"))
+                .ok()?;
+        if let Ok(mut guard) = store.lock() {
+            if let Some(local_store) = guard.as_mut() {
+                let _ = EnrollmentStorage::recover_revocation(&storage, local_store);
+            }
+        }
+        Some(storage)
     })()
     .map(|storage| Box::new(storage) as Box<dyn EnrollmentStorage>)
     .unwrap_or_else(|| Box::new(UnavailableEnrollmentStorage));
@@ -692,6 +788,11 @@ fn start_background_sync(server: &ServerState) {
             if let (Ok(mut connection), Ok(transport)) =
                 (connection.try_lock(), HttpTransport::new())
             {
+                if recover_connection(&mut connection, &store).is_err() {
+                    drop(connection);
+                    thread::sleep(BACKGROUND_SYNC_INTERVAL);
+                    continue;
+                }
                 if connection.status().registered {
                     if let Some(binding) = connection.policy_enrollment_binding().map(str::to_owned)
                     {
@@ -721,7 +822,12 @@ fn start_background_sync(server: &ServerState) {
                             Err(_) => {}
                         }
                     }
-                    let _ = register_desktop_capability(&mut connection, &transport, &store);
+                    if connection.status().registered
+                        && register_desktop_capability(&mut connection, &transport, &store)
+                            == Err(timelimit_protocol::Error::DeviceRemoved)
+                    {
+                        let _ = recover_connection(&mut connection, &store);
+                    }
                 }
             }
             thread::sleep(BACKGROUND_SYNC_INTERVAL);
@@ -756,6 +862,8 @@ pub fn run() {
             background::setup(app)?;
             #[cfg(not(target_os = "macos"))]
             {
+                let directory = app.path().app_data_dir()?;
+                app.manage(acquire_runtime_owner(&directory)?);
                 let observer = ForegroundObserverState::new();
                 start_foreground_observer(&observer);
                 app.manage(observer);
@@ -810,6 +918,24 @@ mod tests {
 
     fn memory_store() -> Store {
         Store::new(Connection::open_in_memory().unwrap(), STORE_LIMITS).unwrap()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn runtime_owner_excludes_a_second_instance_until_release() {
+        let mut nonce = [0_u8; 16];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let name = nonce
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let directory = std::env::temp_dir().join(format!("timelimit-owner-{name}"));
+        let first = acquire_runtime_owner(&directory).unwrap();
+        assert!(acquire_runtime_owner(&directory).is_err());
+        drop(first);
+        let next = acquire_runtime_owner(&directory).unwrap();
+        drop(next);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

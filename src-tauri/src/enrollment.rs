@@ -335,6 +335,7 @@ mod observed_app_tests {
 }
 
 trait CredentialBackend: Send {
+    fn delete(&self, metadata: &EnrollmentMetadata) -> Result<(), EnrollmentStorageError>;
     fn read(
         &self,
         metadata: &EnrollmentMetadata,
@@ -350,6 +351,36 @@ trait CredentialBackend: Send {
 trait MetadataBackend: Send {
     fn load(&self) -> Result<Option<EnrollmentMetadata>, EnrollmentStorageError>;
     fn save(&self, metadata: &EnrollmentMetadata) -> Result<(), EnrollmentStorageError>;
+    fn pending(&self) -> Result<Option<RevocationJournal>, EnrollmentStorageError> {
+        Ok(None)
+    }
+    fn begin(&self, _binding: &str) -> Result<(), EnrollmentStorageError> {
+        Err(EnrollmentStorageError)
+    }
+    fn mark_cleaned(&self, _binding: &str) -> Result<(), EnrollmentStorageError> {
+        Err(EnrollmentStorageError)
+    }
+    fn finish(&self, _binding: &str) -> Result<(), EnrollmentStorageError> {
+        Err(EnrollmentStorageError)
+    }
+}
+
+struct RevocationJournal {
+    metadata: EnrollmentMetadata,
+    binding: String,
+}
+
+trait InventoryCleanup {
+    fn delete(&self, binding: &str) -> Result<(), EnrollmentStorageError>;
+}
+
+impl InventoryCleanup for KeyringObservedAppStorage {
+    fn delete(&self, binding: &str) -> Result<(), EnrollmentStorageError> {
+        match Self::entry(binding)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(EnrollmentStorageError),
+        }
+    }
 }
 
 /// Coordinates non-secret metadata with a native credential backend. The
@@ -360,10 +391,52 @@ struct PersistentEnrollmentStorage<C, M> {
     metadata: M,
 }
 
+impl<C: CredentialBackend, M: MetadataBackend> PersistentEnrollmentStorage<C, M> {
+    fn recover_revocation(
+        &self,
+        inventory: &dyn InventoryCleanup,
+        mut purge: impl FnMut(&str) -> Result<(), EnrollmentStorageError>,
+    ) -> Result<bool, EnrollmentStorageError> {
+        let Some(binding) = self.cleanup_revocation(inventory)? else {
+            return Ok(false);
+        };
+        purge(&binding)?;
+        self.metadata.finish(&binding)?;
+        Ok(true)
+    }
+
+    fn cleanup_revocation(
+        &self,
+        inventory: &dyn InventoryCleanup,
+    ) -> Result<Option<String>, EnrollmentStorageError> {
+        let Some(journal) = self.metadata.pending()? else {
+            return Ok(None);
+        };
+        self.credentials.delete(&journal.metadata)?;
+        inventory.delete(&journal.binding)?;
+        self.metadata.mark_cleaned(&journal.binding)?;
+        Ok(Some(journal.binding))
+    }
+}
+
+fn policy_binding(metadata: &EnrollmentMetadata) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(metadata.server_url.as_bytes());
+    digest.update([0]);
+    digest.update(metadata.own_device_id.as_bytes());
+    digest.update([0]);
+    digest.update(metadata.credential_id.as_bytes());
+    format!("{:x}", digest.finalize())
+}
+
 impl<C: CredentialBackend, M: MetadataBackend> EnrollmentStorage
     for PersistentEnrollmentStorage<C, M>
 {
     fn load(&self) -> Result<Option<RestoredEnrollment>, EnrollmentStorageError> {
+        if self.metadata.pending()?.is_some() {
+            return Err(EnrollmentStorageError);
+        }
         let Some(metadata) = self.metadata.load()? else {
             return Ok(None);
         };
@@ -382,6 +455,9 @@ impl<C: CredentialBackend, M: MetadataBackend> EnrollmentStorage
         metadata: &EnrollmentMetadata,
         credential: &str,
     ) -> Result<EnrollmentCredential, EnrollmentStorageError> {
+        if self.metadata.pending()?.is_some() {
+            return Err(EnrollmentStorageError);
+        }
         let previous = self.metadata.load()?;
         let allow_create = previous.as_ref() != Some(metadata);
         let credential = self.credentials.write(metadata, credential, allow_create)?;
@@ -409,6 +485,13 @@ impl KeyringBackend {
 }
 
 impl CredentialBackend for KeyringBackend {
+    fn delete(&self, metadata: &EnrollmentMetadata) -> Result<(), EnrollmentStorageError> {
+        match Self::entry(metadata)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(EnrollmentStorageError),
+        }
+    }
+
     fn read(
         &self,
         metadata: &EnrollmentMetadata,
@@ -465,11 +548,20 @@ impl SqliteMetadataBackend {
         let connection = Connection::open(path).map_err(|_| EnrollmentStorageError)?;
         connection
             .execute_batch(
-                "CREATE TABLE IF NOT EXISTS enrollment_metadata (
+                "PRAGMA synchronous = FULL;
+                CREATE TABLE IF NOT EXISTS enrollment_metadata (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     server_url TEXT NOT NULL,
                     own_device_id TEXT NOT NULL,
                     credential_id TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS enrollment_revocation (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    server_url TEXT NOT NULL,
+                    own_device_id TEXT NOT NULL,
+                    credential_id TEXT NOT NULL,
+                    binding TEXT NOT NULL,
+                    cleaned INTEGER NOT NULL DEFAULT 0
                 );",
             )
             .map_err(|_| EnrollmentStorageError)?;
@@ -497,6 +589,98 @@ impl SqliteMetadataBackend {
 }
 
 impl MetadataBackend for SqliteMetadataBackend {
+    fn pending(&self) -> Result<Option<RevocationJournal>, EnrollmentStorageError> {
+        let connection = self.0.lock().map_err(|_| EnrollmentStorageError)?;
+        let journal: Option<RevocationJournal> = connection.query_row(
+            "SELECT server_url, own_device_id, credential_id, binding FROM enrollment_revocation WHERE id = 1",
+            [],
+            |row| Ok(RevocationJournal {
+                metadata: EnrollmentMetadata {
+                    server_url: row.get(0)?,
+                    own_device_id: row.get(1)?,
+                    credential_id: row.get(2)?,
+                },
+                binding: row.get(3)?,
+            }),
+        ).optional().map_err(|_| EnrollmentStorageError)?;
+        if journal
+            .as_ref()
+            .is_some_and(|journal| policy_binding(&journal.metadata) != journal.binding)
+        {
+            return Err(EnrollmentStorageError);
+        }
+        Ok(journal)
+    }
+
+    fn begin(&self, binding: &str) -> Result<(), EnrollmentStorageError> {
+        let mut connection = self.0.lock().map_err(|_| EnrollmentStorageError)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| EnrollmentStorageError)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT binding FROM enrollment_revocation WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| EnrollmentStorageError)?;
+        if let Some(existing) = existing {
+            return if existing == binding {
+                Ok(())
+            } else {
+                Err(EnrollmentStorageError)
+            };
+        }
+        let metadata: EnrollmentMetadata = tx.query_row(
+            "SELECT server_url, own_device_id, credential_id FROM enrollment_metadata WHERE id = 1",
+            [],
+            |row| Ok(EnrollmentMetadata {
+                server_url: row.get(0)?,
+                own_device_id: row.get(1)?,
+                credential_id: row.get(2)?,
+            }),
+        ).map_err(|_| EnrollmentStorageError)?;
+        if policy_binding(&metadata) != binding {
+            return Err(EnrollmentStorageError);
+        }
+        tx.execute(
+            "INSERT INTO enrollment_revocation (id, server_url, own_device_id, credential_id, binding) VALUES (1, ?1, ?2, ?3, ?4)",
+            params![metadata.server_url, metadata.own_device_id, metadata.credential_id, binding],
+        ).map_err(|_| EnrollmentStorageError)?;
+        tx.execute("DELETE FROM enrollment_metadata WHERE id = 1", [])
+            .map_err(|_| EnrollmentStorageError)?;
+        tx.commit().map_err(|_| EnrollmentStorageError)
+    }
+
+    fn mark_cleaned(&self, binding: &str) -> Result<(), EnrollmentStorageError> {
+        let connection = self.0.lock().map_err(|_| EnrollmentStorageError)?;
+        let updated = connection
+            .execute(
+                "UPDATE enrollment_revocation SET cleaned = 1 WHERE id = 1 AND binding = ?1",
+                [binding],
+            )
+            .map_err(|_| EnrollmentStorageError)?;
+        if updated != 1 {
+            return Err(EnrollmentStorageError);
+        }
+        Ok(())
+    }
+
+    fn finish(&self, binding: &str) -> Result<(), EnrollmentStorageError> {
+        let connection = self.0.lock().map_err(|_| EnrollmentStorageError)?;
+        let deleted = connection
+            .execute(
+                "DELETE FROM enrollment_revocation WHERE id = 1 AND binding = ?1 AND cleaned = 1",
+                [binding],
+            )
+            .map_err(|_| EnrollmentStorageError)?;
+        if deleted != 1 {
+            return Err(EnrollmentStorageError);
+        }
+        Ok(())
+    }
+
     fn load(&self) -> Result<Option<EnrollmentMetadata>, EnrollmentStorageError> {
         let connection = self.0.lock().map_err(|_| EnrollmentStorageError)?;
         connection
@@ -520,6 +704,16 @@ impl MetadataBackend for SqliteMetadataBackend {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| EnrollmentStorageError)?;
+        let pending: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM enrollment_revocation)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| EnrollmentStorageError)?;
+        if pending {
+            return Err(EnrollmentStorageError);
+        }
         transaction
             .execute(
                 "INSERT INTO enrollment_metadata (id, server_url, own_device_id, credential_id)
@@ -539,22 +733,68 @@ impl MetadataBackend for SqliteMetadataBackend {
     }
 }
 
-pub struct NativeEnrollmentStorage(
-    PersistentEnrollmentStorage<KeyringBackend, SqliteMetadataBackend>,
-);
+pub struct NativeEnrollmentStorage {
+    storage: PersistentEnrollmentStorage<KeyringBackend, SqliteMetadataBackend>,
+    operation: Mutex<()>,
+}
 
 impl NativeEnrollmentStorage {
+    pub fn begin_revocation(&self, binding: &str) -> Result<(), EnrollmentStorageError> {
+        let _guard = self.operation.lock().map_err(|_| EnrollmentStorageError)?;
+        self.storage.metadata.begin(binding)
+    }
+
     pub fn open(path: &std::path::Path) -> Result<Self, EnrollmentStorageError> {
-        Ok(Self(PersistentEnrollmentStorage {
-            credentials: KeyringBackend,
-            metadata: SqliteMetadataBackend::open(path)?,
-        }))
+        Ok(Self {
+            storage: PersistentEnrollmentStorage {
+                credentials: KeyringBackend,
+                metadata: SqliteMetadataBackend::open(path)?,
+            },
+            operation: Mutex::new(()),
+        })
     }
 }
 
 impl EnrollmentStorage for NativeEnrollmentStorage {
+    fn begin_revocation(&self, binding: &str) -> Result<(), EnrollmentStorageError> {
+        NativeEnrollmentStorage::begin_revocation(self, binding)
+    }
+
+    fn finish_revocation(
+        &self,
+        store: &mut timelimit_store::Store,
+    ) -> Result<(), EnrollmentStorageError> {
+        let _guard = self.operation.lock().map_err(|_| EnrollmentStorageError)?;
+        if !self
+            .storage
+            .recover_revocation(&KeyringObservedAppStorage, |binding| {
+                store
+                    .purge_enrollment(binding)
+                    .map_err(|_| EnrollmentStorageError)
+            })?
+        {
+            return Err(EnrollmentStorageError);
+        }
+        Ok(())
+    }
+
+    fn recover_revocation(
+        &self,
+        store: &mut timelimit_store::Store,
+    ) -> Result<(), EnrollmentStorageError> {
+        let _guard = self.operation.lock().map_err(|_| EnrollmentStorageError)?;
+        self.storage
+            .recover_revocation(&KeyringObservedAppStorage, |binding| {
+                store
+                    .purge_enrollment(binding)
+                    .map_err(|_| EnrollmentStorageError)
+            })?;
+        Ok(())
+    }
+
     fn load(&self) -> Result<Option<RestoredEnrollment>, EnrollmentStorageError> {
-        self.0.load()
+        let _guard = self.operation.lock().map_err(|_| EnrollmentStorageError)?;
+        self.storage.load()
     }
 
     fn save(
@@ -562,7 +802,8 @@ impl EnrollmentStorage for NativeEnrollmentStorage {
         metadata: &EnrollmentMetadata,
         credential: &str,
     ) -> Result<EnrollmentCredential, EnrollmentStorageError> {
-        self.0.save(metadata, credential)
+        let _guard = self.operation.lock().map_err(|_| EnrollmentStorageError)?;
+        self.storage.save(metadata, credential)
     }
 }
 
@@ -649,9 +890,18 @@ mod tests {
     struct FakeCredentials {
         values: RefCell<HashMap<String, Zeroizing<Vec<u8>>>>,
         write_error: bool,
+        delete_error: std::cell::Cell<bool>,
     }
 
     impl CredentialBackend for FakeCredentials {
+        fn delete(&self, metadata: &EnrollmentMetadata) -> Result<(), EnrollmentStorageError> {
+            if self.delete_error.get() {
+                return Err(EnrollmentStorageError);
+            }
+            self.values.borrow_mut().remove(&fake_account(metadata));
+            Ok(())
+        }
+
         fn read(
             &self,
             metadata: &EnrollmentMetadata,
@@ -726,6 +976,232 @@ mod tests {
             *self.value.borrow_mut() = Some(metadata.clone());
             Ok(())
         }
+    }
+
+    #[derive(Default)]
+    struct FakeInventory {
+        bindings: RefCell<std::collections::HashSet<String>>,
+        delete_error: std::cell::Cell<bool>,
+    }
+
+    impl InventoryCleanup for FakeInventory {
+        fn delete(&self, binding: &str) -> Result<(), EnrollmentStorageError> {
+            if self.delete_error.get() {
+                return Err(EnrollmentStorageError);
+            }
+            self.bindings.borrow_mut().remove(binding);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn revocation_retries_failures_and_preserves_other_bindings() {
+        let storage = PersistentEnrollmentStorage {
+            credentials: FakeCredentials::default(),
+            metadata: SqliteMetadataBackend::open(std::path::Path::new(":memory:")).unwrap(),
+        };
+        let inventory = FakeInventory::default();
+        let revoked = metadata();
+        let binding = policy_binding(&revoked);
+        let mut other = revoked.clone();
+        other.server_url = "https://other.example.test/".into();
+        let other_binding = policy_binding(&other);
+        storage.save(&revoked, TOKEN).unwrap();
+        storage.credentials.write(&other, TOKEN, true).unwrap();
+        inventory
+            .bindings
+            .borrow_mut()
+            .extend([binding.clone(), other_binding.clone()]);
+
+        // A failed journal transaction must not delete either enrollment item.
+        storage.metadata.0.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON enrollment_revocation BEGIN SELECT RAISE(FAIL, 'fail'); END;"
+        ).unwrap();
+        assert!(storage.metadata.begin(&binding).is_err());
+        assert!(storage.metadata.pending().unwrap().is_none());
+        assert!(storage.load().unwrap().is_some());
+        storage
+            .metadata
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_insert")
+            .unwrap();
+        storage.metadata.0.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_begin BEFORE DELETE ON enrollment_metadata BEGIN SELECT RAISE(FAIL, 'fail'); END;"
+        ).unwrap();
+        assert!(storage.metadata.begin(&binding).is_err());
+        assert!(storage.metadata.pending().unwrap().is_none());
+        assert!(storage.load().unwrap().is_some());
+        storage
+            .metadata
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_begin")
+            .unwrap();
+        assert!(storage.metadata.begin(&other_binding).is_err());
+        storage.metadata.begin(&binding).unwrap();
+        storage.metadata.begin(&binding).unwrap();
+        assert!(storage.load().is_err());
+        assert!(storage.save(&other, TOKEN).is_err());
+        assert!(storage.metadata.finish(&binding).is_err());
+
+        storage.credentials.delete_error.set(true);
+        assert!(storage.cleanup_revocation(&inventory).is_err());
+        assert!(storage.credentials.read(&revoked).unwrap().is_some());
+        storage.credentials.delete_error.set(false);
+        inventory.delete_error.set(true);
+        assert!(storage.cleanup_revocation(&inventory).is_err());
+        assert!(storage.credentials.read(&revoked).unwrap().is_none());
+        assert!(inventory.bindings.borrow().contains(&binding));
+        inventory.delete_error.set(false);
+
+        storage.metadata.0.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_mark BEFORE UPDATE ON enrollment_revocation BEGIN SELECT RAISE(FAIL, 'fail'); END;"
+        ).unwrap();
+        assert!(storage.cleanup_revocation(&inventory).is_err());
+        assert!(storage.metadata.finish(&binding).is_err());
+        storage
+            .metadata
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_mark")
+            .unwrap();
+
+        assert!(storage
+            .recover_revocation(&inventory, |_| Err(EnrollmentStorageError))
+            .is_err());
+        assert!(storage.metadata.pending().unwrap().is_some());
+        assert!(storage.save(&other, TOKEN).is_err());
+        storage.metadata.0.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_finish BEFORE DELETE ON enrollment_revocation BEGIN SELECT RAISE(FAIL, 'fail'); END;"
+        ).unwrap();
+        assert!(storage.recover_revocation(&inventory, |_| Ok(())).is_err());
+        assert!(storage.metadata.pending().unwrap().is_some());
+        storage
+            .metadata
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_finish")
+            .unwrap();
+        assert!(storage
+            .recover_revocation(&inventory, |actual| {
+                assert_eq!(actual, binding);
+                Ok(())
+            })
+            .unwrap());
+        assert!(!storage.recover_revocation(&inventory, |_| Ok(())).unwrap());
+        assert!(storage.load().unwrap().is_none());
+        assert!(storage.credentials.read(&other).unwrap().is_some());
+        assert!(inventory.bindings.borrow().contains(&other_binding));
+        assert!(!inventory.bindings.borrow().contains(&binding));
+        storage.save(&other, TOKEN).unwrap();
+    }
+
+    #[test]
+    fn revocation_journal_survives_reopen_before_cleanup_and_external_purge() {
+        let mut nonce = [0u8; 16];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "timelimit-enrollment-revocation-{}-{:02x?}.sqlite",
+            std::process::id(),
+            nonce
+        ));
+        let binding = policy_binding(&metadata());
+        let credentials = FakeCredentials::default();
+        let inventory = FakeInventory::default();
+        let storage = PersistentEnrollmentStorage {
+            credentials,
+            metadata: SqliteMetadataBackend::open(&path).unwrap(),
+        };
+        storage.save(&metadata(), TOKEN).unwrap();
+        inventory.bindings.borrow_mut().insert(binding.clone());
+        storage.metadata.begin(&binding).unwrap();
+        let PersistentEnrollmentStorage {
+            credentials,
+            metadata: db,
+        } = storage;
+        drop(db);
+        let storage = PersistentEnrollmentStorage {
+            credentials,
+            metadata: SqliteMetadataBackend::open(&path).unwrap(),
+        };
+        assert_eq!(
+            storage.metadata.pending().unwrap().unwrap().binding,
+            binding
+        );
+        assert!(storage.save(&metadata(), TOKEN).is_err());
+        storage.credentials.delete_error.set(true);
+        assert!(storage.recover_revocation(&inventory, |_| Ok(())).is_err());
+        let PersistentEnrollmentStorage {
+            credentials,
+            metadata: db,
+        } = storage;
+        drop(db);
+        credentials.delete_error.set(false);
+        let storage = PersistentEnrollmentStorage {
+            credentials,
+            metadata: SqliteMetadataBackend::open(&path).unwrap(),
+        };
+        assert!(storage.load().is_err());
+        inventory.delete_error.set(true);
+        assert!(storage.recover_revocation(&inventory, |_| Ok(())).is_err());
+        let PersistentEnrollmentStorage {
+            credentials,
+            metadata: db,
+        } = storage;
+        drop(db);
+        inventory.delete_error.set(false);
+        let storage = PersistentEnrollmentStorage {
+            credentials,
+            metadata: SqliteMetadataBackend::open(&path).unwrap(),
+        };
+        assert!(storage
+            .recover_revocation(&inventory, |_| Err(EnrollmentStorageError))
+            .is_err());
+        let PersistentEnrollmentStorage {
+            credentials,
+            metadata: db,
+        } = storage;
+        drop(db);
+        let reopened = PersistentEnrollmentStorage {
+            credentials,
+            metadata: SqliteMetadataBackend::open(&path).unwrap(),
+        };
+        assert!(reopened.save(&metadata(), TOKEN).is_err());
+        reopened.metadata.0.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_finish BEFORE DELETE ON enrollment_revocation BEGIN SELECT RAISE(FAIL, 'fail'); END;"
+        ).unwrap();
+        assert!(reopened.recover_revocation(&inventory, |_| Ok(())).is_err());
+        let PersistentEnrollmentStorage {
+            credentials,
+            metadata: db,
+        } = reopened;
+        drop(db);
+        let reopened = PersistentEnrollmentStorage {
+            credentials,
+            metadata: SqliteMetadataBackend::open(&path).unwrap(),
+        };
+        assert!(reopened.load().is_err());
+        reopened
+            .metadata
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_finish")
+            .unwrap();
+        assert!(reopened
+            .recover_revocation(&inventory, |actual| {
+                assert_eq!(actual, binding);
+                Ok(())
+            })
+            .unwrap());
+        assert!(reopened.metadata.pending().unwrap().is_none());
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
