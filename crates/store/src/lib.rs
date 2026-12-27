@@ -644,6 +644,36 @@ impl Store {
         Ok(Self { connection, limits })
     }
 
+    /// Atomically removes all state scoped to a revoked enrollment. Repeating
+    /// this operation is safe, including after a failed transaction or reopen.
+    /// Shared, unscoped legacy state and desktop sequence counters are retained.
+    pub fn purge_enrollment(&mut self, enrollment_binding: &str) -> Result<(), Error> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Delete children explicitly before their parent, regardless of the
+        // connection's foreign_keys setting.
+        for table in [
+            "local_usage_intervals",
+            "local_usage_effects",
+            "local_usage_overlay",
+            "desktop_outbox",
+            "desktop_inflight_batch",
+            "desktop_reconciliation",
+            "desktop_inventory_state",
+            "key_request_sender_state",
+            "key_request_state",
+            "policy_snapshot",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE enrollment_binding = ?1"),
+                [enrollment_binding],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn status(&self) -> Result<Status, Error> {
         Ok(self.connection.query_row(
             "SELECT total_ms, last_sequence, acknowledged_through, (SELECT count(*) FROM outbox)
@@ -1907,6 +1937,147 @@ mod tests {
             .open(&path)
             .unwrap();
         path
+    }
+
+    #[test]
+    fn purge_is_atomic_binding_scoped_and_retryable_after_reopen() {
+        const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const TABLES: &[&str] = &[
+            "local_usage_intervals",
+            "local_usage_effects",
+            "local_usage_overlay",
+            "desktop_outbox",
+            "desktop_inflight_batch",
+            "desktop_reconciliation",
+            "desktop_inventory_state",
+            "key_request_sender_state",
+            "key_request_state",
+        ];
+        let path = temporary_path("purge");
+        {
+            let mut store = Store::new(Connection::open(&path).unwrap(), LIMITS).unwrap();
+            store
+                .connection
+                .pragma_update(None, "foreign_keys", "ON")
+                .unwrap();
+            store.save_policy_snapshot(&ready_snapshot(0)).unwrap();
+            store.commit_usage(1, 10, b"old").unwrap();
+            for (binding, action) in [(ENROLLMENT_BINDING, 1), (OTHER, 2)] {
+                let db = &store.connection;
+                db.execute(
+                    "INSERT INTO local_usage_overlay VALUES (?1, 'ABC123', 20, 10, 2)",
+                    [binding],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO local_usage_intervals VALUES (?1, 'ABC123', 20, 'interval')",
+                    [binding],
+                )
+                .unwrap();
+                db.execute("INSERT INTO local_usage_effects (enrollment_binding, action_number, category_id, day_epoch, baseline_ms, used_ms, extra_ms) VALUES (?1, 1, 'ABC123', 20, 0, 10, 2)", [binding]).unwrap();
+                db.execute(
+                    "INSERT INTO desktop_outbox VALUES (?1, ?2, X'01')",
+                    params![action, binding],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO desktop_inflight_batch VALUES (?1, X'01')",
+                    [binding],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO desktop_reconciliation VALUES (?1, 1)",
+                    [binding],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO desktop_inventory_state VALUES (?1, ?2)",
+                    params![binding, "d".repeat(64)],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO key_request_sender_state VALUES (?1, 'sender', 1)",
+                    [binding],
+                )
+                .unwrap();
+                db.execute("INSERT INTO key_request_state VALUES (?1, 1)", [binding])
+                    .unwrap();
+            }
+            store.connection.execute_batch("CREATE TRIGGER fail_purge BEFORE DELETE ON key_request_state BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+            assert!(matches!(
+                store.purge_enrollment(ENROLLMENT_BINDING),
+                Err(Error::Database(_))
+            ));
+            for table in TABLES {
+                let count: i64 = store
+                    .connection
+                    .query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE enrollment_binding=?1"),
+                        [ENROLLMENT_BINDING],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 1, "{table}");
+            }
+            assert!(store.policy_snapshot().unwrap().is_some());
+            store
+                .connection
+                .execute_batch("DROP TRIGGER fail_purge")
+                .unwrap();
+        }
+        {
+            let mut store = Store::new(Connection::open(&path).unwrap(), LIMITS).unwrap();
+            store.purge_enrollment(ENROLLMENT_BINDING).unwrap();
+            store.purge_enrollment(ENROLLMENT_BINDING).unwrap();
+            for table in TABLES {
+                for (binding, expected) in [(ENROLLMENT_BINDING, 0), (OTHER, 1)] {
+                    let count: i64 = store
+                        .connection
+                        .query_row(
+                            &format!("SELECT count(*) FROM {table} WHERE enrollment_binding=?1"),
+                            [binding],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(count, expected, "{table}");
+                }
+            }
+            assert!(store.policy_snapshot().unwrap().is_none());
+            assert_eq!(store.pending().unwrap().len(), 1);
+            // Recreating the same binding cannot restore its prior outbox or
+            // interval identities.
+            store
+                .connection
+                .execute(
+                    "INSERT INTO local_usage_overlay VALUES (?1, 'ABC123', 20, 0, 0)",
+                    [ENROLLMENT_BINDING],
+                )
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO local_usage_intervals VALUES (?1, 'ABC123', 20, 'interval')",
+                    [ENROLLMENT_BINDING],
+                )
+                .unwrap();
+            assert!(store
+                .pending_desktop_actions(ENROLLMENT_BINDING)
+                .unwrap()
+                .is_empty());
+        }
+        {
+            let mut store = Store::new(Connection::open(&path).unwrap(), LIMITS).unwrap();
+            assert!(store
+                .pending_desktop_actions(ENROLLMENT_BINDING)
+                .unwrap()
+                .is_empty());
+            let mut other_snapshot = ready_snapshot(0);
+            other_snapshot.enrollment_binding = OTHER.into();
+            store.save_policy_snapshot(&other_snapshot).unwrap();
+            store.purge_enrollment(ENROLLMENT_BINDING).unwrap();
+            assert_eq!(store.policy_snapshot().unwrap(), Some(other_snapshot));
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

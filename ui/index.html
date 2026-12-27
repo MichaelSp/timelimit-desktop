@@ -12,7 +12,20 @@
       <h1>TimeLimit Desktop</h1>
       <p id="connection-message" role="status"></p>
       <button id="connection-retry" type="button" hidden>Try again</button>
-      <form id="setup" hidden>
+      <form id="setup" aria-describedby="setup-disclosure" hidden>
+        <section id="setup-disclosure" aria-labelledby="disclosure-title">
+          <h2 id="disclosure-title">Before you connect</h2>
+          <p class="notice"><strong>This is experimental, not active protection.</strong> Connecting does not currently count usage, warn about limits, or stop apps. Windows is observe-only and its service and observer are incomplete.</p>
+          <h3>What is observed and sent</h3>
+          <p>On macOS, the background helper observes which app is in the foreground and can collect its app identity and display name, even without confirming that the session is unlocked. It stores a bounded inventory locally and sends an encrypted inventory to the server for an authorized parent to view and assign apps. It does not collect browser sites or tabs, screenshots, keystrokes, or app contents.</p>
+          <h3>Background operation and credentials</h3>
+          <p>The macOS helper runs as the signed-in user and can continue after you close the window or quit the tray. It is not tamper-resistant: the same user can stop or interfere with it. An administrator or someone with system-level access can also bypass it. Other OS accounts are not covered by this connection.</p>
+          <p>Use a parent-issued add-device code. The resulting device credential is stored in the OS credential store; keep the code private. Connecting requires a compatible server and parent app, and a connection or successful sync does not establish protection.</p>
+          <h3>Offline use and app termination</h3>
+          <p>Changes and device removal made by a parent cannot reach a disconnected computer until it reconnects. Cached policy is time-limited and may stop being usable; offline protection is not guaranteed. If enforcement becomes available in a future release, a blocked app may run briefly before being stopped, and unsaved work could be lost.</p>
+          <h3>Retention and removal</h3>
+          <p>Enrollment credentials and the observed app inventory can remain on this computer after the window is closed or the tray is quit. Server-side device and inventory data may remain separately. Retention and deletion are not yet fully verified, and this app does not currently offer a complete local removal flow.</p>
+        </section>
         <fieldset id="setup-fields">
           <legend>Connect device</legend>
           <label for="server-url">Server base URL (HTTPS)</label>

@@ -26,6 +26,12 @@ session and policy eligibility. Parent configuration of the idle threshold,
 macOS unlock detection and verified termination, Windows service and observer,
 installer/signing, and end-to-end acceptance remain incomplete.
 
+When the server confirms that a device was removed, the client stops using its
+enrollment and retries local cleanup if storage is unavailable. Removal made
+while offline can only be detected after reconnecting. Unsent usage for a
+confirmed removed device is discarded; complete uninstall and local removal
+remain unimplemented.
+
 The macOS helper runs with the logged-in user's permissions; it is not a
 tamper-resistant service. The direct-install `.app` is unsigned and
 notarization, production installers, automatic updates, and native-platform

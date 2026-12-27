@@ -26,7 +26,7 @@ pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DESKTOP_ACTIONS_PER_REQUEST: usize = 50;
 const ANDROID_INT_MAX: u64 = i32::MAX as u64;
-pub const LIMITATION: &str = "When protected credential storage is available, device credentials are kept only in the OS credential store. No monitoring, policy evaluation, or enforcement is active.";
+pub const LIMITATION: &str = "When protected credential storage is available, device credentials are kept only in the OS credential store. Foreground app identities and display names may be observed and uploaded as encrypted inventory for parent app assignment. Production usage accounting and policy-triggered enforcement are not active.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -42,6 +42,7 @@ pub enum Error {
     CredentialStorage,
     DesktopSyncUnavailable,
     DuplicateUsageDelta,
+    DeviceRemoved,
 }
 
 enum PullStatusError {
@@ -65,6 +66,7 @@ impl Error {
             Self::CredentialStorage => "Protected credential storage is unavailable. No durable registration was saved.",
             Self::DesktopSyncUnavailable => "Desktop sync capability is unavailable. Sync status successfully before retrying inventory.",
             Self::DuplicateUsageDelta => "This supplied daily usage interval was already committed.",
+            Self::DeviceRemoved => "This device was removed. Local cleanup is required.",
         }
     }
 }
@@ -125,6 +127,17 @@ pub trait EnrollmentStorage: Send {
         metadata: &EnrollmentMetadata,
         credential: &str,
     ) -> Result<EnrollmentCredential, EnrollmentStorageError>;
+    /// Persist the cleanup intent before deleting any enrollment data.
+    fn begin_revocation(&self, _binding: &str) -> Result<(), EnrollmentStorageError> {
+        Err(EnrollmentStorageError)
+    }
+    /// Resume idempotent cleanup, including the binding-scoped local store.
+    fn finish_revocation(&self, _store: &mut Store) -> Result<(), EnrollmentStorageError> {
+        Err(EnrollmentStorageError)
+    }
+    fn recover_revocation(&self, _store: &mut Store) -> Result<(), EnrollmentStorageError> {
+        Ok(())
+    }
 }
 
 impl<T: EnrollmentStorage + ?Sized> EnrollmentStorage for Box<T> {
@@ -138,6 +151,18 @@ impl<T: EnrollmentStorage + ?Sized> EnrollmentStorage for Box<T> {
         credential: &str,
     ) -> Result<EnrollmentCredential, EnrollmentStorageError> {
         (**self).save(metadata, credential)
+    }
+
+    fn begin_revocation(&self, binding: &str) -> Result<(), EnrollmentStorageError> {
+        (**self).begin_revocation(binding)
+    }
+
+    fn finish_revocation(&self, store: &mut Store) -> Result<(), EnrollmentStorageError> {
+        (**self).finish_revocation(store)
+    }
+
+    fn recover_revocation(&self, store: &mut Store) -> Result<(), EnrollmentStorageError> {
+        (**self).recover_revocation(store)
     }
 }
 
@@ -1070,6 +1095,28 @@ fn valid_used_times(value: &Value) -> Result<bool, Error> {
     Ok(unsupported)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RemovalStatus {
+    is_device_removed: bool,
+}
+
+fn confirmed_removed(transport: &impl Transport, base: &Url, body: &Value) -> bool {
+    let Some(token) = body.get("deviceAuthToken").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(url) = base.join("sync/is-device-removed") else {
+        return false;
+    };
+    let Ok(response) = transport.post(url, json!({"deviceAuthToken": token})) else {
+        return false;
+    };
+    (200..300).contains(&response.status)
+        && response.body.len() <= MAX_RESPONSE_BYTES
+        && serde_json::from_slice::<RemovalStatus>(&response.body)
+            .is_ok_and(|status| status.is_device_removed)
+}
+
 /// Only a 400 response to the opt-in v2 descriptor triggers a legacy retry.
 /// Transport failures and other HTTP statuses remain visible to the caller.
 fn request_pull_status(
@@ -1077,6 +1124,7 @@ fn request_pull_status(
     base: &Url,
     body: Value,
 ) -> Result<Value, PullStatusError> {
+    let token = body.get("deviceAuthToken").cloned().unwrap_or(Value::Null);
     let response = transport
         .post(
             base.join("sync/pull-status")
@@ -1084,6 +1132,11 @@ fn request_pull_status(
             body,
         )
         .map_err(PullStatusError::Error)?;
+    if response.status == 401
+        && confirmed_removed(transport, base, &json!({"deviceAuthToken": token}))
+    {
+        return Err(PullStatusError::Error(Error::DeviceRemoved));
+    }
     if response.status == 400 {
         return Err(PullStatusError::UnsupportedRequest);
     }
@@ -1103,7 +1156,14 @@ fn request<T: DeserializeOwned>(
     path: &str,
     body: Value,
 ) -> Result<T, Error> {
+    let token = body.get("deviceAuthToken").cloned();
     let response = transport.post(base.join(path).map_err(|_| Error::InvalidUrl)?, body)?;
+    if response.status == 401
+        && path == "sync/push-actions"
+        && confirmed_removed(transport, base, &json!({"deviceAuthToken": token}))
+    {
+        return Err(Error::DeviceRemoved);
+    }
     if !(200..300).contains(&response.status) {
         return Err(Error::HttpStatus);
     }
@@ -1264,6 +1324,8 @@ pub struct Connection<S: EnrollmentStorage> {
     public_key_upload_receipt: Option<String>,
     pending_type3: Vec<PendingType3>,
     device_signing_keys: std::collections::HashMap<String, [u8; 32]>,
+    revocation_pending: Option<String>,
+    revocation_journaled: bool,
 }
 
 struct PendingType3 {
@@ -1291,6 +1353,8 @@ impl<S: EnrollmentStorage> Connection<S> {
             public_key_upload_receipt: None,
             pending_type3: Vec::new(),
             device_signing_keys: std::collections::HashMap::new(),
+            revocation_pending: None,
+            revocation_journaled: false,
         };
         connection.reload_enrollment();
         connection
@@ -1299,6 +1363,9 @@ impl<S: EnrollmentStorage> Connection<S> {
     /// Recheck protected storage before background work. Losing access clears
     /// the in-memory credential; an unchanged enrollment retains sync state.
     pub fn reload_enrollment(&mut self) {
+        if self.revocation_pending.is_some() {
+            return;
+        }
         let previous = self.enrollment.take();
         self.credential_storage = CredentialStorageStatus::Ready;
         match self.storage.load() {
@@ -1387,6 +1454,39 @@ impl<S: EnrollmentStorage> Connection<S> {
         self.trusted_clock.as_ref()
     }
 
+    fn quarantine_removed(&mut self) {
+        self.revocation_pending = self.enrollment.take().map(|e| e.policy_binding);
+        self.desktop_sync_v1 = false;
+        self.trusted_clock = None;
+        self.own_device_public_key = None;
+        self.public_key_upload_receipt = None;
+        self.pending_type3.clear();
+        self.device_signing_keys.clear();
+        self.last_error = Some(Error::DeviceRemoved);
+        self.credential_storage = CredentialStorageStatus::Unavailable;
+        self.revocation_journaled = self
+            .revocation_pending
+            .as_deref()
+            .is_some_and(|binding| self.storage.begin_revocation(binding).is_ok());
+    }
+
+    /// Retry an interrupted cleanup before allowing any enrollment work.
+    pub fn resume_revocation(&mut self, store: &mut Store) -> Result<(), EnrollmentStorageError> {
+        if let Some(binding) = self.revocation_pending.as_deref() {
+            if !self.revocation_journaled {
+                self.storage.begin_revocation(binding)?;
+                self.revocation_journaled = true;
+            }
+            self.storage.finish_revocation(store)?;
+            self.revocation_pending = None;
+            self.revocation_journaled = false;
+            self.credential_storage = CredentialStorageStatus::Ready;
+        } else {
+            self.storage.recover_revocation(store)?;
+        }
+        Ok(())
+    }
+
     pub fn register(
         &mut self,
         transport: &impl Transport,
@@ -1395,6 +1495,11 @@ impl<S: EnrollmentStorage> Connection<S> {
         name: &str,
         model: &str,
     ) -> Result<(), Error> {
+        if self.revocation_pending.is_some()
+            || self.credential_storage == CredentialStorageStatus::Unavailable
+        {
+            return Err(Error::CredentialStorage);
+        }
         if self.enrollment.is_some() {
             return Err(Error::AlreadyRegistered);
         }
@@ -1469,6 +1574,20 @@ impl<S: EnrollmentStorage> Connection<S> {
     }
 
     fn sync_with_store_clock(
+        &mut self,
+        transport: &impl Transport,
+        store: &mut Store,
+        monotonic_ms: Option<&mut dyn FnMut() -> u64>,
+    ) -> Result<PolicySnapshot, Error> {
+        let result = self.sync_with_store_clock_inner(transport, store, monotonic_ms);
+        if self.revocation_pending.is_some() {
+            let _ = self.resume_revocation(store);
+            return Err(Error::DeviceRemoved);
+        }
+        result
+    }
+
+    fn sync_with_store_clock_inner(
         &mut self,
         transport: &impl Transport,
         store: &mut Store,
@@ -1611,6 +1730,10 @@ impl<S: EnrollmentStorage> Connection<S> {
             }
             Err(PullStatusError::Error(error)) => Err(error),
         };
+        if matches!(result, Err(Error::DeviceRemoved)) {
+            self.quarantine_removed();
+            return Err(Error::DeviceRemoved);
+        }
         match result {
             Ok(data) => {
                 let (device_public_key, device_keys) =
@@ -2002,7 +2125,7 @@ impl<S: EnrollmentStorage> Connection<S> {
                 }))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let response: Value = request(
+        let response: Value = match request(
             transport,
             &enrollment.server,
             "sync/push-actions",
@@ -2011,7 +2134,13 @@ impl<S: EnrollmentStorage> Connection<S> {
                 "actions": actions,
                 "desktopCheckpoint": { "id": id, "payloadSha256": payload_sha256 }
             }),
-        )?;
+        ) {
+            Err(Error::DeviceRemoved) => {
+                self.quarantine_removed();
+                return Err(Error::DeviceRemoved);
+            }
+            result => result?,
+        };
         if response.get("shouldDoFullSync").and_then(Value::as_bool) != Some(false) {
             return Err(Error::DesktopSyncUnavailable);
         }
@@ -3383,6 +3512,76 @@ mod tests {
             .push_desktop_inventory_snapshot(&transport, &mut store, &encryptor, newer)
             .unwrap();
         assert_eq!(transport.requests.borrow().len(), 3);
+    }
+
+    #[test]
+    fn unauthorized_inventory_push_checks_removal_without_losing_pending_actions() {
+        struct UnauthorizedPush(bool);
+        impl Transport for UnauthorizedPush {
+            fn post(&self, url: Url, body: Value) -> Result<HttpResponse, Error> {
+                let (status, response) = match url.path() {
+                    "/child/add-device" => (
+                        200,
+                        json!({
+                            "deviceAuthToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "ownDeviceId":"abcdef", "data":{"fullVersion":0,"apiLevel":9}
+                        }),
+                    ),
+                    "/sync/push-actions" => (401, json!({})),
+                    "/sync/is-device-removed" => {
+                        assert_eq!(
+                            body,
+                            json!({"deviceAuthToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+                        );
+                        (200, json!({"isDeviceRemoved": self.0}))
+                    }
+                    _ => panic!("unexpected endpoint"),
+                };
+                Ok(HttpResponse {
+                    status,
+                    body: serde_json::to_vec(&response).unwrap(),
+                })
+            }
+        }
+        for removed in [false, true] {
+            let transport = UnauthorizedPush(removed);
+            let mut connection = Connection::new(TestStorage);
+            connection
+                .register(&transport, "http://localhost:8080", "code", "name", "model")
+                .unwrap();
+            connection.desktop_sync_v1 = true;
+            let binding = connection.policy_enrollment_binding().unwrap().to_owned();
+            let mut store = Store::new(
+                SqliteConnection::open_in_memory().unwrap(),
+                Limits {
+                    max_pending: 8,
+                    max_payload_bytes: 800 * 1024,
+                },
+            )
+            .unwrap();
+            let encryptor = Encryptor::new(&[7; 16], 0).unwrap();
+            let result = connection.push_desktop_inventory_snapshot(
+                &transport,
+                &mut store,
+                &encryptor,
+                vec![ObservedDesktopApp {
+                    canonical_id: "mac:com.example.editor".into(),
+                    display_name: "Editor".into(),
+                }],
+            );
+            assert_eq!(
+                result,
+                Err(if removed {
+                    Error::DeviceRemoved
+                } else {
+                    Error::HttpStatus
+                })
+            );
+            // The test storage cannot journal; even confirmed removal must not
+            // discard actions before a durable cleanup intent exists.
+            assert!(!store.pending_desktop_actions(&binding).unwrap().is_empty());
+            assert_eq!(connection.status().registered, !removed);
+        }
     }
 
     #[test]
