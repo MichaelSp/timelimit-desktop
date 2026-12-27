@@ -116,22 +116,57 @@ pub fn respond_to_type3_request(
     sender_signing_public_key: &[u8],
     request: Type3KeyRequest<'_>,
 ) -> Result<Type3KeyResponse, Error> {
+    if request.data_type != 3 {
+        return Err(Error::InvalidRequest);
+    }
+    respond_to_inventory_request(
+        secrets,
+        enrolled_device_id,
+        sender_signing_public_key,
+        request,
+        &secrets.inventory_key(),
+    )
+}
+
+/// Android installed-app base and diff requests use distinct container keys.
+pub fn respond_to_android_request(
+    secrets: &EnrollmentSecrets,
+    enrolled_device_id: &str,
+    sender_signing_public_key: &[u8],
+    request: Type3KeyRequest<'_>,
+    key: &[u8; 16],
+) -> Result<Type3KeyResponse, Error> {
+    if !matches!(request.data_type, 1 | 2) {
+        return Err(Error::InvalidRequest);
+    }
+    respond_to_inventory_request(
+        secrets,
+        enrolled_device_id,
+        sender_signing_public_key,
+        request,
+        key,
+    )
+}
+
+fn respond_to_inventory_request(
+    secrets: &EnrollmentSecrets,
+    enrolled_device_id: &str,
+    sender_signing_public_key: &[u8],
+    request: Type3KeyRequest<'_>,
+    inventory_key: &[u8; 16],
+) -> Result<Type3KeyResponse, Error> {
     if request.server_sequence_number > MAX_SAFE_INTEGER
         || request.sender_sequence_number < 0
         || request.sender_sequence_number as u64 > MAX_SAFE_INTEGER
     {
         return Err(Error::InvalidSequence);
     }
-    if request.data_type != 3
-        || request.device_id != Some(enrolled_device_id)
-        || request.category_id.is_some()
-    {
+    if request.device_id != Some(enrolled_device_id) || request.category_id.is_some() {
         return Err(Error::InvalidRequest);
     }
     let signed_request = authenticate_type3_request(sender_signing_public_key, &request)?;
     let ephemeral = KeyPair::generate();
     let shared_secret = ephemeral.agree(request.temp_key)?;
-    let inventory_key = secrets.inventory_key();
     let encrypted_key = wrap_inventory_key(&shared_secret[..], &inventory_key[..])?;
     let responder_temp_key = ephemeral.public_key();
     let response_signed_data = KeyResponseSignedData {

@@ -1393,6 +1393,14 @@ struct PendingType3 {
     signature: Vec<u8>,
 }
 
+fn android_inventory_key(secrets: &EnrollmentSecrets, kind: i32) -> Zeroizing<[u8; 16]> {
+    let material = Zeroizing::new(hmac_sha256(
+        &secrets.encode()[..],
+        &[b"TimeLimit Windows app inventory v1\0", &kind.to_be_bytes()],
+    ));
+    Zeroizing::new(material[..16].try_into().expect("fixed key size"))
+}
+
 impl<S: EnrollmentStorage> Connection<S> {
     /// Restores only a complete, valid metadata and OS-credential pair.
     pub fn new(storage: S) -> Self {
@@ -1664,7 +1672,7 @@ impl<S: EnrollmentStorage> Connection<S> {
             {
                 let _ = self.transmit_desktop_outbox(transport, store);
             }
-            if self.consume_type3_requests(store).is_ok()
+            if self.consume_inventory_requests(store, transport).is_ok()
                 && store
                     .pending_desktop_actions(&binding)
                     .is_ok_and(|pending| !pending.is_empty())
@@ -1813,6 +1821,88 @@ impl<S: EnrollmentStorage> Connection<S> {
             ],
         );
         Ok(hex_bytes(&digest))
+    }
+
+    pub fn push_windows_inventory(
+        &mut self,
+        transport: &impl Transport,
+        store: &mut Store,
+        apps: Vec<(String, String)>,
+    ) -> Result<(), Error> {
+        use timelimit_inventory::android_snapshot::{encrypt, App, Recommendation, Snapshot};
+        let enrollment = self.enrollment.as_ref().ok_or(Error::NotRegistered)?;
+        let binding = &enrollment.policy_binding;
+        if !self.desktop_sync_v1
+            || self.own_device_public_key != Some(Some(enrollment._secrets.signing_public_key()))
+        {
+            return Err(Error::DesktopSyncUnavailable);
+        }
+        if !store
+            .pending_desktop_actions(binding)
+            .map_err(|_| Error::Transport)?
+            .is_empty()
+        {
+            return self.transmit_desktop_outbox(transport, store);
+        }
+        let plaintext = serde_json::to_vec(&apps).map_err(|_| Error::InvalidInput)?;
+        if apps.is_empty()
+            || apps.len() > MAX_DESKTOP_INVENTORY_APPS
+            || plaintext.len() > MAX_DESKTOP_INVENTORY_BYTES
+        {
+            return Err(Error::InvalidInput);
+        }
+        let digest = self.desktop_inventory_snapshot_digest(&plaintext)?;
+        if store
+            .encrypted_inventory_matches(binding, &digest)
+            .map_err(|_| Error::Transport)?
+        {
+            return Ok(());
+        }
+        let mut snapshot = Snapshot::default();
+        for (package_name, title) in apps {
+            if !package_name.starts_with("windows.app.x")
+                || title.is_empty()
+                || title.len() > 256
+                || title.chars().any(char::is_control)
+            {
+                return Err(Error::InvalidInput);
+            }
+            snapshot.apps.push(App {
+                package_name,
+                title,
+                is_launchable: true,
+                recommendation: Recommendation::None,
+            });
+        }
+        let counter = store
+            .reserve_inventory_counter()
+            .map_err(|_| Error::Transport)?;
+        let encrypted = encrypt(
+            &*android_inventory_key(&enrollment._secrets, 1),
+            0,
+            counter,
+            &snapshot,
+        )
+        .map_err(|_| Error::InvalidInput)?;
+        let diff = timelimit_inventory::android_snapshot::encrypt_empty_diff(
+            &*android_inventory_key(&enrollment._secrets, 2),
+            0,
+            counter,
+            0,
+            counter,
+        )
+        .map_err(|_| Error::InvalidInput)?;
+        let action = canonical_action(
+            json!({"type":"UPDATE_INSTALLED_APPS","b":BASE64.encode(encrypted),"d":BASE64.encode(diff),"w":false}),
+        )?;
+        if store
+            .queue_encrypted_inventory_snapshot(binding, &action, &digest)
+            .map_err(|_| Error::Transport)?
+            .is_some()
+        {
+            self.transmit_desktop_outbox(transport, store)?;
+        }
+        Ok(())
     }
 
     /// Encrypts and queues a complete bounded desktop inventory snapshot. The
@@ -2001,7 +2091,11 @@ impl<S: EnrollmentStorage> Connection<S> {
         Ok(false)
     }
 
-    fn consume_type3_requests(&mut self, store: &mut Store) -> Result<(), Error> {
+    fn consume_inventory_requests(
+        &mut self,
+        store: &mut Store,
+        transport: &impl Transport,
+    ) -> Result<(), Error> {
         let binding = self
             .enrollment
             .as_ref()
@@ -2020,11 +2114,37 @@ impl<S: EnrollmentStorage> Connection<S> {
         let enrollment = self.enrollment.as_ref().ok_or(Error::NotRegistered)?;
         let own_id = enrollment.own_device_id.clone();
         let secrets = &enrollment._secrets;
+        // desktopSync filters the server queue to type 3. Once an enrollment
+        // publishes Android inventory, use only its type 1/2 stream for the
+        // durable cursor. Never replace policy or signing keys with this pull.
+        let android = store
+            .has_encrypted_inventory(&binding)
+            .map_err(|_| Error::Transport)?;
+        if android {
+            let cursor = store
+                .key_request_cursor(&binding)
+                .map_err(|_| Error::Transport)?;
+            let data = request_pull_status(transport, &enrollment.server, json!({
+                "deviceAuthToken": enrollment.token.as_str(),
+                "status": {"clientLevel":4,"devices":"","apps":{},"categories":{},"users":"","kri":cursor}
+            })).map_err(|_| Error::Transport)?;
+            self.pending_type3 = parse_type3_requests(data.get("krq"))?;
+        }
         for request in &self.pending_type3 {
             let cursor = store
                 .key_request_cursor(&binding)
                 .map_err(|_| Error::Transport)?;
             if request.server_sequence <= cursor {
+                continue;
+            }
+            if android
+                && (!matches!(request.data_type, 1 | 2)
+                    || request.device_id.as_deref() != Some(own_id.as_str())
+                    || request.category_id.is_some())
+            {
+                store
+                    .commit_key_request_progress(&binding, request.server_sequence, None, None)
+                    .map_err(|_| Error::Transport)?;
                 continue;
             }
             let Some(sender_key) = self.device_signing_keys.get(&request.sender_id) else {
@@ -2051,9 +2171,18 @@ impl<S: EnrollmentStorage> Connection<S> {
                         .map_err(|_| Error::Transport)?;
                     continue;
                 }
-                if let Ok(response) =
+                let response = if android {
+                    timelimit_keyexchange::respond_to_android_request(
+                        secrets,
+                        &own_id,
+                        sender_key,
+                        request_view,
+                        &android_inventory_key(secrets, request.data_type),
+                    )
+                } else {
                     respond_to_type3_request(secrets, &own_id, sender_key, request_view)
-                {
+                };
+                if let Ok(response) = response {
                     let action = canonical_action(json!({
                         "type": "REPLY_TO_KEY_REQUEST",
                         "rsn": response.request_server_sequence_number,
@@ -2985,6 +3114,10 @@ mod tests {
                 .pointer("/status/kri")
                 .and_then(Value::as_u64)
                 .ok_or(Error::InvalidResponse)?;
+            let legacy = body.pointer("/status/clientLevel") == Some(&json!(4));
+            if legacy {
+                assert!(body.pointer("/status/desktopSync").is_none());
+            }
             self.pulls.borrow_mut().push(cursor);
             let mut snapshot = full_snapshot();
             let own = body.get("deviceAuthToken").map(|_| "abcdef").unwrap();
@@ -2993,15 +3126,14 @@ mod tests {
                 if self.include_sender_key { json!({"deviceId":"par123","pk":BASE64.encode(self.sender.signing_public_key())}) }
                 else { json!({"deviceId":"par123"}) }
             ]});
-            snapshot["krq"] = if cursor
-                < self.request.borrow()["request"]["srvSeq"]
-                    .as_u64()
-                    .unwrap_or(0)
-            {
-                json!([self.request.borrow()["request"].clone()])
-            } else {
-                json!([])
-            };
+            let request = &self.request.borrow()["request"];
+            let android_request = matches!(request["type"].as_i64(), Some(1 | 2));
+            snapshot["krq"] =
+                if legacy == android_request && cursor < request["srvSeq"].as_u64().unwrap_or(0) {
+                    json!([request])
+                } else {
+                    json!([])
+                };
             Ok(HttpResponse {
                 status: 200,
                 body: serde_json::to_vec(&snapshot).unwrap(),
@@ -3054,57 +3186,84 @@ mod tests {
     }
 
     #[test]
-    fn type3_reply_commits_cursor_before_transmit_and_retries_identical_action() {
-        let sender = EnrollmentSecrets::generate();
-        let request = signed_type3_request(&sender, 7, 4);
-        let transport =
-            Type3Transport::new(sender, json!({"ownKey":null,"request":request}), true, true);
-        let mut connection = Connection::new(TestStorage);
-        connection
-            .register(&transport, "http://localhost:8080", "code", "name", "model")
-            .unwrap();
-        transport.request.borrow_mut()["ownKey"] = json!(BASE64.encode(
+    fn inventory_replies_commit_cursor_before_transmit_and_retry_identical_actions() {
+        for kind in [1, 2, 3] {
+            let sender = EnrollmentSecrets::generate();
+            let request = signed_type3_request_fields(&sender, 7, 4, Some("abcdef"), None, kind);
+            let transport =
+                Type3Transport::new(sender, json!({"ownKey":null,"request":request}), true, true);
+            let mut connection = Connection::new(TestStorage);
             connection
-                .enrollment
-                .as_ref()
-                .unwrap()
-                ._secrets
-                .signing_public_key()
-        ));
-        let binding = connection.policy_enrollment_binding().unwrap().to_owned();
-        let mut store = Store::new(
-            SqliteConnection::open_in_memory().unwrap(),
-            Limits {
-                max_pending: 8,
-                max_payload_bytes: 1024,
-            },
-        )
-        .unwrap();
-        assert!(connection.sync_with_store(&transport, &mut store).is_ok());
-        assert_eq!(store.key_request_cursor(&binding).unwrap(), 7);
-        let first = store.pending_desktop_actions(&binding).unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&first[0].payload).unwrap()["type"],
-            "REPLY_TO_KEY_REQUEST"
-        );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&first[0].payload).unwrap()["rsn"],
-            7
-        );
-        assert_eq!(
-            store
-                .key_request_sender_high_water(&binding, "par123")
-                .unwrap(),
-            Some(4)
-        );
-        connection.sync_with_store(&transport, &mut store).unwrap();
-        assert_eq!(
-            &*transport.actions.borrow()[0],
-            &*transport.actions.borrow()[1]
-        );
-        assert_eq!(*transport.pulls.borrow(), vec![0, 7]);
-        assert!(store.pending_desktop_actions(&binding).unwrap().is_empty());
+                .register(&transport, "http://localhost:8080", "code", "name", "model")
+                .unwrap();
+            transport.request.borrow_mut()["ownKey"] = json!(BASE64.encode(
+                connection
+                    .enrollment
+                    .as_ref()
+                    .unwrap()
+                    ._secrets
+                    .signing_public_key()
+            ));
+            let binding = connection.policy_enrollment_binding().unwrap().to_owned();
+            let mut store = Store::new(
+                SqliteConnection::open_in_memory().unwrap(),
+                Limits {
+                    max_pending: 8,
+                    max_payload_bytes: 1024,
+                },
+            )
+            .unwrap();
+            if kind != 3 {
+                let upload = RetryTransport::default();
+                connection.desktop_sync_v1 = true;
+                let secrets = &connection.enrollment.as_ref().unwrap()._secrets;
+                assert_ne!(
+                    *android_inventory_key(secrets, 1),
+                    *android_inventory_key(secrets, 2)
+                );
+                connection.own_device_public_key = Some(Some(secrets.signing_public_key()));
+                let apps = vec![("windows.app.x612e657865".into(), "a.exe".into())];
+                assert_eq!(
+                    connection.push_windows_inventory(&upload, &mut store, apps.clone()),
+                    Err(Error::Transport)
+                );
+                connection
+                    .push_windows_inventory(&upload, &mut store, apps)
+                    .unwrap();
+            }
+            assert!(connection.sync_with_store(&transport, &mut store).is_ok());
+            assert_eq!(store.key_request_cursor(&binding).unwrap(), 7);
+            let first = store.pending_desktop_actions(&binding).unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&first[0].payload).unwrap()["type"],
+                "REPLY_TO_KEY_REQUEST"
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&first[0].payload).unwrap()["rsn"],
+                7
+            );
+            assert_eq!(
+                store
+                    .key_request_sender_high_water(&binding, "par123")
+                    .unwrap(),
+                Some(4)
+            );
+            connection.sync_with_store(&transport, &mut store).unwrap();
+            assert_eq!(
+                &*transport.actions.borrow()[0],
+                &*transport.actions.borrow()[1]
+            );
+            assert_eq!(
+                *transport.pulls.borrow(),
+                if kind == 3 {
+                    vec![0, 7]
+                } else {
+                    vec![0, 0, 7, 7]
+                }
+            );
+            assert!(store.pending_desktop_actions(&binding).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -3214,7 +3373,7 @@ mod tests {
     fn authenticated_wrong_target_and_invalid_signature_advance_without_replies() {
         let sender = EnrollmentSecrets::generate();
         let mut request =
-            signed_type3_request_fields(&sender, 5, 9, Some("other1"), Some("CAT123"), 2);
+            signed_type3_request_fields(&sender, 5, 9, Some("other1"), Some("CAT123"), 3);
         let transport = Type3Transport::new(
             sender,
             json!({"ownKey":null,"request":request}),
@@ -3483,6 +3642,56 @@ mod tests {
                 "desktopReceipt": {"id": checkpoint["id"], "payloadSha256": checkpoint["payloadSha256"], "acceptedThrough": checkpoint["id"].as_str().unwrap().parse::<u64>().unwrap()}
             })).unwrap() })
         }
+    }
+
+    #[test]
+    fn windows_base_requires_verified_key_and_retries_only_ciphertext() {
+        let transport = RetryTransport::default();
+        let mut connection = Connection::new(TestStorage);
+        connection
+            .register(&transport, "http://localhost:8080", "code", "name", "model")
+            .unwrap();
+        connection.desktop_sync_v1 = true;
+        let mut store = Store::new(
+            SqliteConnection::open_in_memory().unwrap(),
+            Limits {
+                max_pending: 8,
+                max_payload_bytes: 800 * 1024,
+            },
+        )
+        .unwrap();
+        let apps = vec![(
+            "windows.app.x6e6f74657061642e657865".to_string(),
+            "notepad.exe".to_string(),
+        )];
+        assert_eq!(
+            connection.push_windows_inventory(&transport, &mut store, apps.clone()),
+            Err(Error::DesktopSyncUnavailable)
+        );
+        let secrets = &connection.enrollment.as_ref().unwrap()._secrets;
+        let key = android_inventory_key(secrets, 1);
+        connection.own_device_public_key = Some(Some(secrets.signing_public_key()));
+        assert_eq!(
+            connection.push_windows_inventory(&transport, &mut store, apps.clone()),
+            Err(Error::Transport)
+        );
+        for _ in 0..2 {
+            connection
+                .push_windows_inventory(&transport, &mut store, apps.clone())
+                .unwrap();
+        }
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        let wire = requests[0]["actions"][0]["encodedAction"].as_str().unwrap();
+        assert!(!wire.contains("notepad") && !wire.contains("windows.app"));
+        let action: Value = serde_json::from_str(wire).unwrap();
+        assert_eq!(action["type"], "UPDATE_INSTALLED_APPS");
+        assert!(action["d"].as_str().is_some_and(|s| !s.is_empty()));
+        let encrypted = BASE64.decode(action["b"].as_str().unwrap()).unwrap();
+        let decoded = timelimit_inventory::android_snapshot::decrypt(&*key, &encrypted).unwrap();
+        assert_eq!(decoded.apps[0].package_name, apps[0].0);
+        assert_eq!(decoded.apps[0].title, apps[0].1);
     }
 
     #[test]
