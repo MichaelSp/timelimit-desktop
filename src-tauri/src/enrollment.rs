@@ -53,8 +53,7 @@ impl ObservedAppStorage for KeyringObservedAppStorage {
                     || apps.len() > timelimit_protocol::MAX_DESKTOP_INVENTORY_APPS
                     || apps.iter().any(|app| !app.valid())
                     || apps.iter().any(|app| {
-                        timelimit_protocol::canonical_macos_inventory_id(&app.canonical_id)
-                            .as_deref()
+                        canonical_inventory_id(&app.canonical_id).as_deref()
                             != Some(app.canonical_id.as_str())
                     })
                     || apps.iter().enumerate().any(|(index, app)| {
@@ -106,6 +105,14 @@ pub(crate) fn observed_app_storage() -> Box<dyn ObservedAppStorage> {
     Box::new(KeyringObservedAppStorage)
 }
 
+fn canonical_inventory_id(id: &str) -> Option<String> {
+    if id.starts_with("win:") {
+        timelimit_protocol::canonical_windows_inventory_id(id)
+    } else {
+        timelimit_protocol::canonical_macos_inventory_id(id)
+    }
+}
+
 pub(crate) fn record_observed_app(
     storage: &dyn ObservedAppStorage,
     binding: &str,
@@ -114,7 +121,7 @@ pub(crate) fn record_observed_app(
     if binding.len() != 64 || !binding.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(RecordObservedAppError::InvalidOrOverLimit);
     }
-    let canonical_id = timelimit_protocol::canonical_macos_inventory_id(&observation.canonical_id)
+    let canonical_id = canonical_inventory_id(&observation.canonical_id)
         .ok_or(RecordObservedAppError::InvalidOrOverLimit)?;
     let observation = ObservedDesktopApp {
         canonical_id,
@@ -130,6 +137,9 @@ pub(crate) fn record_observed_app(
         .iter_mut()
         .find(|app| app.canonical_id == observation.canonical_id)
     {
+        if existing.display_name == observation.display_name {
+            return Ok(apps);
+        }
         existing.display_name = observation.display_name;
     } else {
         if apps.len() >= timelimit_protocol::MAX_DESKTOP_INVENTORY_APPS {

@@ -8,13 +8,12 @@ mod process_instance;
 #[cfg(target_os = "macos")]
 mod session_eligibility;
 #[cfg(target_os = "windows")]
-mod windows_runtime;
-// Exercise the compatibility encoder without publishing plaintext inventory.
-#[cfg(all(test, target_os = "windows"))]
 mod windows_inventory;
 #[cfg(target_os = "windows")]
 #[path = "background/policy_activation.rs"]
 mod windows_policy_activation;
+#[cfg(target_os = "windows")]
+mod windows_runtime;
 #[cfg(target_os = "macos")]
 use background::{
     get_category_dashboard, get_connection_status, get_foreground_app, get_status, register_device,
@@ -492,7 +491,34 @@ fn register_desktop_capability(
     connection.register_desktop_capability(transport, store)?;
     // Publication is gated by the successful full pull observation held
     // privately by the protocol layer. This adds no webview status fields.
-    let _ = connection.publish_device_public_key(transport, store);
+    let confirmed = connection.publish_device_public_key(transport, store);
+    #[cfg(target_os = "windows")]
+    if matches!(confirmed, Ok(true)) {
+        let binding = connection
+            .policy_enrollment_binding()
+            .ok_or(timelimit_protocol::Error::NotRegistered)?;
+        let observed = enrollment::observed_app_storage()
+            .load(binding)
+            .map_err(|_| timelimit_protocol::Error::Transport)?;
+        let mut inventory = windows_inventory::ObservedInventory::default();
+        for app in observed {
+            if let Some(exe) = app.canonical_id.strip_prefix("win:") {
+                inventory
+                    .observe(exe, &app.display_name)
+                    .map_err(|_| timelimit_protocol::Error::InvalidInput)?;
+            }
+        }
+        let apps: Vec<_> = inventory
+            .snapshot()
+            .into_iter()
+            .map(|app| (app.package_name, app.title))
+            .collect();
+        if !apps.is_empty() {
+            connection.push_windows_inventory(transport, store, apps)?;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = confirmed;
     Ok(())
 }
 

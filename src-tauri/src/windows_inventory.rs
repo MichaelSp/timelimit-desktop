@@ -2,7 +2,7 @@
 //!
 //! This module deliberately does not serialize or send plaintext installed-app
 //! actions. Android's installed-app base/diff uses a different encrypted
-//! container and payload format, for which the desktop currently has no codec.
+//! container and payload format, encoded by the inventory crate.
 //! Observations are not an enumeration of installed applications.
 
 use std::collections::BTreeMap;
@@ -83,9 +83,7 @@ impl ObservedInventory {
         Ok(changed)
     }
 
-    /// In-memory input for a future Android-compatible encrypted base encoder.
-    /// Use recommendation `none`, no activities, and preserve the encrypted
-    /// outbox's retry/ack semantics when wiring UPDATE_INSTALLED_APPS.
+    /// Deterministic input for the Android-compatible encrypted base encoder.
     pub(crate) fn snapshot(&self) -> Vec<InstalledApp> {
         self.apps.values().cloned().collect()
     }

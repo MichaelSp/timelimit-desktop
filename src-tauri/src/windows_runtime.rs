@@ -359,6 +359,8 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
             let mut last_tick = Instant::now();
             let mut previous: Option<ForegroundProcess> = None;
             let mut previous_eligible = false;
+            let inventory = crate::enrollment::observed_app_storage();
+            let mut last_recorded = None;
             let mut previous_policy: Option<(String, String, u64)> = None;
             let mut interval = 0u64;
             let mut pending: Option<(String, String, u64, String, u64, u64)> = None;
@@ -406,6 +408,24 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
                     else {
                         return;
                     };
+                    if let Some(app) = process.as_ref().filter(|_| eligible) {
+                        let identity = (binding.clone(), app.app_id.clone());
+                        if last_recorded.as_ref() != Some(&identity) {
+                            let observation = timelimit_protocol::ObservedDesktopApp {
+                                canonical_id: format!("win:{}", app.app_id),
+                                display_name: app.app_id.clone(),
+                            };
+                            if crate::enrollment::record_observed_app(
+                                inventory.as_ref(),
+                                &binding,
+                                observation,
+                            )
+                            .is_ok()
+                            {
+                                last_recorded = Some(identity);
+                            }
+                        }
+                    }
                     let Ok(mut store_guard) = server.store.lock() else {
                         return;
                     };
