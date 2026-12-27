@@ -678,19 +678,25 @@ fn parse_desktop_policy(
             return Ok(inactive());
         }
         let category_id = family_scoped_id(item.get("categoryId"))?;
+        let platform = item.get("platform").and_then(Value::as_str);
         let bundle_id = text(item.get("bundleId"))?;
-        if item.get("platform").and_then(Value::as_str) != Some("macos")
-            || !valid_bundle_id(bundle_id)
-            || !identities.insert(bundle_id)
-            || !category_ids.contains(category_id)
-        {
+        let valid_identity = match platform {
+            Some("macos") => valid_bundle_id(bundle_id),
+            Some("windows") => valid_windows_app_id(bundle_id),
+            _ => false,
+        };
+        if !valid_identity || !identities.insert(bundle_id) || !category_ids.contains(category_id) {
             return Ok(inactive());
         }
         typed.push((
             category_id,
             CachedDesktopApp {
-                platform: DesktopPlatform::Macos,
-                bundle_id: bundle_id.to_owned(),
+                platform: if platform == Some("macos") {
+                    DesktopPlatform::Macos
+                } else {
+                    DesktopPlatform::Windows
+                },
+                bundle_id: bundle_id.to_ascii_lowercase(),
                 device_id: device_id.to_owned(),
             },
         ));
@@ -828,6 +834,16 @@ fn valid_bundle_id(value: &str) -> bool {
         })
 }
 
+fn valid_windows_app_id(value: &str) -> bool {
+    value.len() <= 255
+        && value.to_ascii_lowercase() == value
+        && value.ends_with(".exe")
+        && value.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+        && value.len() > 4
+}
+
 /// Returns the one policy identity used for a macOS bundle ID. AppKit's raw
 /// spelling is kept by the retained process target for exact revalidation.
 pub fn canonical_macos_bundle_id(value: &str) -> Option<String> {
@@ -840,6 +856,16 @@ pub fn canonical_macos_bundle_id(value: &str) -> Option<String> {
 /// encrypted-inventory identity.
 pub fn canonical_macos_inventory_id(value: &str) -> Option<String> {
     canonical_macos_bundle_id(value).map(|bundle_id| format!("mac:{bundle_id}"))
+}
+
+pub fn canonical_windows_app_id(value: &str) -> Option<String> {
+    let raw = value.strip_prefix("win:").unwrap_or(value);
+    let canonical = raw.to_ascii_lowercase();
+    valid_windows_app_id(&canonical).then_some(canonical)
+}
+
+pub fn canonical_windows_inventory_id(value: &str) -> Option<String> {
+    canonical_windows_app_id(value).map(|app| format!("win:{app}"))
 }
 
 /// The desktop policy parser accepts only the explicitly versioned server
@@ -2065,8 +2091,12 @@ fn parse_device_signing_keys(
         return Ok((None, std::collections::HashMap::new()));
     };
     let devices = value.as_object().ok_or(Error::InvalidResponse)?;
-    let version = safe_number(devices.get("version")).map_err(|_| Error::InvalidResponse)?;
-    if version > MAX_SAFE_INTEGER {
+    let version_valid = match devices.get("version") {
+        Some(Value::String(version)) => version.len() == 4 && version.bytes().all(|b| b.is_ascii_alphanumeric()),
+        Some(value) => safe_number(Some(value)).is_ok(),
+        None => false,
+    };
+    if !version_valid {
         return Err(Error::InvalidResponse);
     }
     let records = devices
@@ -2395,6 +2425,45 @@ mod tests {
     }
 
     #[test]
+    fn windows_desktop_mapping_accepts_canonical_executable_ids() {
+        let mut snapshot = desktop_snapshot();
+        snapshot["desktopPolicy"]["assignments"] = json!([
+            {"categoryId":"CAT123", "platform":"windows", "bundleId":"notepad.exe"}
+        ]);
+        let parsed = parse_policy_snapshot(&snapshot).unwrap();
+        assert_eq!(parsed.health, PolicyHealth::Ready);
+        assert_eq!(
+            parsed.policy.categories[0].desktop_apps,
+            vec![CachedDesktopApp {
+                platform: DesktopPlatform::Windows,
+                bundle_id: "notepad.exe".into(),
+                device_id: "DEV123".into()
+            }]
+        );
+        assert_eq!(
+            canonical_windows_app_id("win:Notepad.EXE").as_deref(),
+            Some("notepad.exe")
+        );
+        assert_eq!(
+            canonical_windows_inventory_id("notepad.exe").as_deref(),
+            Some("win:notepad.exe")
+        );
+
+        for invalid in [
+            "C:\\Windows\\notepad.exe",
+            "notepad",
+            "Notepad.exe",
+            "notepad!.exe",
+        ] {
+            snapshot["desktopPolicy"]["assignments"][0]["bundleId"] = json!(invalid);
+            assert_eq!(
+                parse_policy_snapshot(&snapshot).unwrap().health,
+                PolicyHealth::UnsupportedPolicy
+            );
+        }
+    }
+
+    #[test]
     fn typed_category_exceptions_are_cached_but_legacy_remains_unsupported() {
         let mut typed = desktop_snapshot();
         typed["desktopPolicy"]["categoryBase"][0]["tempBlocked"] = json!(true);
@@ -2678,6 +2747,8 @@ mod tests {
             parse_own_device_public_key(Some(&devices), "dev123"),
             Some(None)
         );
+        let server_version = json!({"version":"aB09", "data":[{"deviceId":"dev123"}]});
+        assert_eq!(parse_own_device_public_key(Some(&server_version), "dev123"), Some(None));
         let key = [7u8; 32];
         let present =
             json!({"version":1,"data": [{"deviceId":"dev123", "pk": BASE64.encode(key)}]});
@@ -2692,6 +2763,7 @@ mod tests {
             json!({"version":1,"data": [{"deviceId":"dev123", "pk": BASE64.encode([1u8; 31])}]}),
             json!({"version":1,"data": [{"deviceId":"dev123", "pk": null}]}),
             json!({"version":-1,"data": [{"deviceId":"dev123"}]}),
+            json!({"version":"bad!","data": [{"deviceId":"dev123"}]}),
             json!({"version":MAX_SAFE_INTEGER + 1,"data": [{"deviceId":"dev123"}]}),
             json!({"data": [{"deviceId":"dev123"}]}),
         ] {

@@ -232,6 +232,7 @@ pub struct CachedDesktopApp {
 #[serde(rename_all = "lowercase")]
 pub enum DesktopPlatform {
     Macos,
+    Windows,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2630,6 +2631,7 @@ mod tests {
                 "policy"
             ]
         );
+        drop(store);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2664,6 +2666,7 @@ mod tests {
             store.save_policy_snapshot(&malformed),
             Err(Error::InvalidPayload)
         ));
+        drop(store);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3328,6 +3331,7 @@ mod tests {
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[1].action_number, 1);
         assert_eq!(pending[1].payload, payload);
+        drop(store);
         std::fs::remove_file(path).unwrap();
     }
 

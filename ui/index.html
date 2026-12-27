@@ -10,6 +10,12 @@
   <body>
     <main>
       <h1>TimeLimit Desktop</h1>
+      <p id="connection-message" class="status" role="status" aria-live="polite">Checking connection…</p>
+      <section id="connected" hidden>
+        <h2>Device registered</h2>
+        <p id="connection-details"></p>
+        <button id="sync" type="button">Sync status</button>
+      </section>
       <form id="setup">
         <fieldset id="setup-fields">
           <legend>Connect device</legend>

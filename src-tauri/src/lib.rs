@@ -7,6 +7,8 @@ mod monotonic;
 mod process_instance;
 #[cfg(target_os = "macos")]
 mod session_eligibility;
+#[cfg(target_os = "windows")]
+mod windows_runtime;
 #[cfg(target_os = "macos")]
 use background::{
     get_connection_status, get_foreground_app, get_status, register_device, sync_server_status,
@@ -194,7 +196,13 @@ impl ForegroundObserverState {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn start_foreground_observer(_observer: &ForegroundObserverState) {}
+fn start_foreground_observer(_observer: &ForegroundObserverState, _server: &ServerState) {
+    #[cfg(target_os = "windows")]
+    windows_runtime::start(Arc::clone(&_observer.current), ServerState {
+        connection: Arc::clone(&_server.connection),
+        store: Arc::clone(&_server.store),
+    });
+}
 
 #[tauri::command]
 #[cfg(not(target_os = "macos"))]
@@ -263,6 +271,7 @@ fn register(
 struct PolicyRefreshOutcome {
     status: ConnectionStatus,
     pull_succeeded: bool,
+    pull_error: Option<timelimit_protocol::Error>,
     transient_network_failure: bool,
     capability_error: Option<timelimit_protocol::Error>,
 }
@@ -314,6 +323,7 @@ fn register_with_policy_refresh(
     Ok(PolicyRefreshOutcome {
         status: connection.status(),
         pull_succeeded,
+        pull_error: None,
         transient_network_failure: false,
         capability_error: None,
     })
@@ -335,7 +345,14 @@ async fn sync_server_status(
 
 #[cfg(not(target_os = "macos"))]
 fn sync(server: &ServerState) -> Result<ConnectionStatus, &'static str> {
-    sync_with_policy_refresh(server).map(|outcome| outcome.status)
+    let outcome = sync_with_policy_refresh(server)?;
+    if !outcome.pull_succeeded {
+        return Err(outcome.pull_error.map_or("Server synchronization failed.", |error| error.message()));
+    }
+    if outcome.capability_error.is_some() {
+        return Err("Policy was synchronized, but desktop capability registration failed.");
+    }
+    Ok(outcome.status)
 }
 
 fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome, &'static str> {
@@ -357,6 +374,7 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
     let pull_succeeded = policy_pull_usable(sync_result.is_ok(), trusted_clock_available);
     let transient_network_failure =
         matches!(sync_result, Err(timelimit_protocol::Error::NetworkFailure));
+    let pull_error = sync_result.as_ref().err().copied();
     match sync_result {
         Ok(snapshot) => persist_policy_snapshot(&store, &binding, snapshot)?,
         Err(
@@ -369,6 +387,7 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
     Ok(PolicyRefreshOutcome {
         status: connection.status(),
         pull_succeeded,
+        pull_error,
         transient_network_failure,
         capability_error,
     })
@@ -665,12 +684,13 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             {
                 let observer = ForegroundObserverState::new();
-                start_foreground_observer(&observer);
                 app.manage(observer);
                 let store = initialize_local_store(app);
                 let policy_store = Arc::clone(&store.store);
                 app.manage(store);
                 let server = initialize_server_state(app, policy_store);
+                let observer = app.state::<ForegroundObserverState>();
+                start_foreground_observer(&observer, &server);
                 start_background_sync(&server);
                 app.manage(server);
             }
