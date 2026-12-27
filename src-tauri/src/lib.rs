@@ -9,6 +9,9 @@ mod process_instance;
 mod session_eligibility;
 #[cfg(target_os = "windows")]
 mod windows_runtime;
+// Exercise the compatibility encoder without publishing plaintext inventory.
+#[cfg(all(test, target_os = "windows"))]
+mod windows_inventory;
 #[cfg(target_os = "windows")]
 #[path = "background/policy_activation.rs"]
 mod windows_policy_activation;

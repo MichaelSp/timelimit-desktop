@@ -45,6 +45,7 @@ pub(super) fn enforcement_fingerprint(
         .map(|app| {
             let platform = match &app.platform {
                 DesktopPlatform::Macos => "macos",
+                DesktopPlatform::Windows => "windows",
             };
             (platform, app.bundle_id.as_str(), app.device_id.as_str())
         })

@@ -1,4 +1,4 @@
-﻿//! Native-only preparation of observed Windows apps for encrypted inventory.
+//! Native-only preparation of observed Windows apps for encrypted inventory.
 //!
 //! This module deliberately does not serialize or send plaintext installed-app
 //! actions. Android's installed-app base/diff uses a different encrypted
@@ -29,8 +29,12 @@ pub(crate) enum InventoryError {
 /// installed-app package. This intentionally rejects paths and noncanonical
 /// input; the foreground observer must supply the same canonical ID as policy.
 pub(crate) fn package_for_executable(exe: &str) -> Result<String, InventoryError> {
-    if exe.len() > 255 || exe.len() <= 4 || !exe.ends_with(".exe")
-        || !exe.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    if exe.len() > 255
+        || exe.len() <= 4
+        || !exe.ends_with(".exe")
+        || !exe.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
     {
         return Err(InventoryError::InvalidExecutable);
     }
@@ -52,17 +56,30 @@ pub(crate) struct ObservedInventory {
 }
 
 impl ObservedInventory {
-    pub(crate) fn observe(&mut self, canonical_exe: &str, title: &str) -> Result<bool, InventoryError> {
+    pub(crate) fn observe(
+        &mut self,
+        canonical_exe: &str,
+        title: &str,
+    ) -> Result<bool, InventoryError> {
         let package_name = package_for_executable(canonical_exe)?;
-        if title.trim().is_empty() || title.len() > MAX_TITLE_BYTES || title.chars().any(char::is_control) {
+        if title.trim().is_empty()
+            || title.len() > MAX_TITLE_BYTES
+            || title.chars().any(char::is_control)
+        {
             return Err(InventoryError::InvalidTitle);
         }
         if !self.apps.contains_key(&package_name) && self.apps.len() >= MAX_APPS {
             return Err(InventoryError::TooManyApps);
         }
-        let app = InstalledApp { package_name: package_name.clone(), title: title.to_owned(), is_launchable: true };
+        let app = InstalledApp {
+            package_name: package_name.clone(),
+            title: title.to_owned(),
+            is_launchable: true,
+        };
         let changed = self.apps.get(&package_name) != Some(&app);
-        if changed { self.apps.insert(package_name, app); }
+        if changed {
+            self.apps.insert(package_name, app);
+        }
         Ok(changed)
     }
 
@@ -80,9 +97,23 @@ mod tests {
 
     #[test]
     fn synthetic_package_uses_lowercase_hex_of_canonical_utf8() {
-        assert_eq!(package_for_executable("notepad.exe").unwrap(), "windows.app.x6e6f74657061642e657865");
-        for invalid in ["Notepad.exe", "win:notepad.exe", "c:\\notepad.exe", "../a.exe", ".exe", "é.exe", "a.exe\0"] {
-            assert_eq!(package_for_executable(invalid), Err(InventoryError::InvalidExecutable));
+        assert_eq!(
+            package_for_executable("notepad.exe").unwrap(),
+            "windows.app.x6e6f74657061642e657865"
+        );
+        for invalid in [
+            "Notepad.exe",
+            "win:notepad.exe",
+            "c:\\notepad.exe",
+            "../a.exe",
+            ".exe",
+            "é.exe",
+            "a.exe\0",
+        ] {
+            assert_eq!(
+                package_for_executable(invalid),
+                Err(InventoryError::InvalidExecutable)
+            );
         }
     }
 
@@ -103,11 +134,17 @@ mod tests {
     #[test]
     fn invalid_or_excess_observations_do_not_mutate_snapshot() {
         let mut inventory = ObservedInventory::default();
-        assert_eq!(inventory.observe("a.exe", " \n"), Err(InventoryError::InvalidTitle));
+        assert_eq!(
+            inventory.observe("a.exe", " \n"),
+            Err(InventoryError::InvalidTitle)
+        );
         for index in 0..MAX_APPS {
             inventory.observe(&format!("a{index}.exe"), "App").unwrap();
         }
-        assert_eq!(inventory.observe("overflow.exe", "App"), Err(InventoryError::TooManyApps));
+        assert_eq!(
+            inventory.observe("overflow.exe", "App"),
+            Err(InventoryError::TooManyApps)
+        );
         assert_eq!(inventory.snapshot().len(), MAX_APPS);
         assert_eq!(inventory.observe("a0.exe", "Updated"), Ok(true));
     }
