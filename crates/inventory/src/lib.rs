@@ -1,8 +1,7 @@
 //! Versioned encrypted inventory containers.
 //!
-//! This crate implements the Android `CryptContainer` wire envelope for the
-//! new desktop inventory format only. It does not parse inventory payloads,
-//! exchange keys, persist counter state, or change legacy Android formats.
+//! The desktop format and Android installed-app base snapshots use distinct
+//! authenticated formats. Key exchange and counter persistence are external.
 
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
@@ -295,3 +294,5 @@ mod tests {
         );
     }
 }
+
+pub mod android_snapshot;

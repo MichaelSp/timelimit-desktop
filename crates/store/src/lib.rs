@@ -531,7 +531,7 @@ impl Store {
                  CREATE TABLE key_request_sender_state (enrollment_binding TEXT NOT NULL, sender_id TEXT NOT NULL, high_water INTEGER NOT NULL CHECK (high_water >= 0), PRIMARY KEY (enrollment_binding, sender_id));
                  PRAGMA user_version = 6;",
             )?,
-            6 | 7 | 8 | 9 | 10 | 11 => (),
+            6 | 7 | 8 | 9 | 10 | 11 | 12 => (),
             other => return Err(Error::UnsupportedSchema(other)),
         }
         // Schema 7 adds an independent local usage overlay and interval
@@ -622,6 +622,13 @@ impl Store {
                 snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64)
             );
             PRAGMA user_version = 11;",
+        )?;
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS encrypted_inventory_state (
+                enrollment_binding TEXT PRIMARY KEY CHECK (length(enrollment_binding) = 64),
+                snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64)
+            );
+            PRAGMA user_version = 12;",
         )?;
         let (count, largest): (u64, u64) = transaction.query_row(
             "SELECT count(*), coalesce(max(length(payload)), 0) FROM outbox",
@@ -983,6 +990,87 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    pub fn has_encrypted_inventory(&self, binding: &str) -> Result<bool, Error> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM encrypted_inventory_state WHERE enrollment_binding=?1)",
+            [binding],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn encrypted_inventory_matches(&self, binding: &str, digest: &str) -> Result<bool, Error> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM encrypted_inventory_state WHERE enrollment_binding=?1 AND snapshot_digest=?2)",
+            params![binding, digest], |row| row.get(0),
+        )?)
+    }
+
+    pub fn queue_encrypted_inventory_snapshot(
+        &mut self,
+        enrollment_binding: &str,
+        payload: &[u8],
+        snapshot_digest: &str,
+    ) -> Result<Option<u64>, Error> {
+        let valid_hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let action: serde_json::Value =
+            serde_json::from_slice(payload).map_err(|_| Error::InvalidPayload)?;
+        let valid_action = action.as_object().is_some_and(|object| {
+            object.len() == 4
+                && action
+                    .get("d")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|d| !d.is_empty())
+                && action.get("type").and_then(|v| v.as_str()) == Some("UPDATE_INSTALLED_APPS")
+                && action
+                    .get("b")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|b| !b.is_empty())
+                && action.get("w").and_then(|v| v.as_bool()).is_some()
+        });
+        if !valid_hex(enrollment_binding)
+            || !valid_hex(snapshot_digest)
+            || payload.len() > self.limits.max_payload_bytes
+            || !valid_action
+        {
+            return Err(Error::InvalidPayload);
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT snapshot_digest FROM encrypted_inventory_state WHERE enrollment_binding=?1",
+                [enrollment_binding],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if previous.as_deref() == Some(snapshot_digest) {
+            return Ok(None);
+        }
+        let pending: i64 =
+            tx.query_row("SELECT count(*) FROM desktop_outbox", [], |row| row.get(0))?;
+        if pending >= self.limits.max_pending as i64 {
+            return Err(Error::QueueFull);
+        }
+        let number: i64 = tx.query_row(
+            "SELECT next_action_number FROM desktop_state WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if number < 0 || number as u64 > MAX_JS_SAFE_INTEGER {
+            return Err(Error::InvalidSequence);
+        }
+        let next = number.checked_add(1).ok_or(Error::Overflow)?;
+        tx.execute("INSERT INTO desktop_outbox (action_number,enrollment_binding,payload) VALUES (?1,?2,?3)", params![number, enrollment_binding, payload])?;
+        tx.execute(
+            "UPDATE desktop_state SET next_action_number=?1 WHERE id=1",
+            [next],
+        )?;
+        tx.execute("INSERT INTO encrypted_inventory_state (enrollment_binding,snapshot_digest) VALUES (?1,?2) ON CONFLICT(enrollment_binding) DO UPDATE SET snapshot_digest=excluded.snapshot_digest", params![enrollment_binding, snapshot_digest])?;
+        tx.commit()?;
+        Ok(Some(number as u64))
     }
 
     pub fn pending_desktop_actions(
@@ -2153,14 +2241,14 @@ mod tests {
                 .connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            11
+            12
         );
         assert_eq!(store.status().unwrap().total_ms, 0);
         let connection = Connection::open_in_memory().unwrap();
-        connection.pragma_update(None, "user_version", 12).unwrap();
+        connection.pragma_update(None, "user_version", 13).unwrap();
         assert!(matches!(
             Store::new(connection, LIMITS),
-            Err(Error::UnsupportedSchema(12))
+            Err(Error::UnsupportedSchema(13))
         ));
         for limits in [
             Limits {
@@ -2180,7 +2268,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_six_migrates_to_eleven_with_empty_usage_overlay() {
+    fn schema_six_migrates_to_current_with_empty_usage_overlay() {
         let path = temporary_path("schema-6-to-7");
         {
             let store = Store::new(Connection::open(&path).unwrap(), LIMITS).unwrap();
@@ -2200,7 +2288,7 @@ mod tests {
                     .connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
-                11
+                12
             );
             assert_eq!(
                 store
@@ -3332,6 +3420,81 @@ mod tests {
         assert_eq!(pending[1].action_number, 1);
         assert_eq!(pending[1].payload, payload);
         drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn encrypted_inventory_retries_exact_bytes_and_deduplicates_across_restart() {
+        let path = temporary_path("encrypted-inventory");
+        let limits = Limits {
+            max_pending: 2,
+            max_payload_bytes: 1024,
+        };
+        let a = br#"{ "type":"UPDATE_INSTALLED_APPS", "b":"YWJj","d":"YWJj", "w":false }"#;
+        let b = br#"{"type":"UPDATE_INSTALLED_APPS","b":"ZGVm","d":"ZGVm","w":false}"#;
+        let first;
+        {
+            let mut store = Store::new(Connection::open(&path).unwrap(), limits).unwrap();
+            assert_eq!(
+                store
+                    .queue_encrypted_inventory_snapshot(ENROLLMENT_BINDING, a, &"a".repeat(64))
+                    .unwrap(),
+                Some(0)
+            );
+            first = store
+                .desktop_inflight_batch(ENROLLMENT_BINDING, 50)
+                .unwrap();
+            assert_eq!(first[0].payload, a);
+            assert_eq!(
+                store
+                    .queue_encrypted_inventory_snapshot(ENROLLMENT_BINDING, b, &"b".repeat(64))
+                    .unwrap(),
+                Some(1)
+            );
+            assert!(matches!(
+                store.queue_encrypted_inventory_snapshot(ENROLLMENT_BINDING, a, &"c".repeat(64)),
+                Err(Error::QueueFull)
+            ));
+        }
+        {
+            let mut store = Store::new(Connection::open(&path).unwrap(), limits).unwrap();
+            assert_eq!(
+                store
+                    .desktop_inflight_batch(ENROLLMENT_BINDING, 50)
+                    .unwrap(),
+                first
+            );
+            assert_eq!(
+                store
+                    .queue_encrypted_inventory_snapshot(ENROLLMENT_BINDING, a, &"b".repeat(64))
+                    .unwrap(),
+                None
+            );
+            store
+                .acknowledge_desktop_batch(ENROLLMENT_BINDING, &first)
+                .unwrap();
+            let second = store
+                .desktop_inflight_batch(ENROLLMENT_BINDING, 50)
+                .unwrap();
+            assert_eq!(second[0].payload, b);
+            store
+                .acknowledge_desktop_batch(ENROLLMENT_BINDING, &second)
+                .unwrap();
+            assert_eq!(
+                store
+                    .queue_encrypted_inventory_snapshot(ENROLLMENT_BINDING, a, &"c".repeat(64))
+                    .unwrap(),
+                Some(2)
+            );
+            assert!(matches!(
+                store.queue_encrypted_inventory_snapshot(
+                    ENROLLMENT_BINDING,
+                    br#"{"type":"UPDATE_INSTALLED_APPS","d":"YWJj","w":true}"#,
+                    &"d".repeat(64)
+                ),
+                Err(Error::InvalidPayload)
+            ));
+        }
         std::fs::remove_file(path).unwrap();
     }
 

@@ -3864,6 +3864,7 @@ name = "timelimit-inventory"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "flate2",
  "getrandom 0.2.17",
 ]
 
