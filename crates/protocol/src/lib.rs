@@ -868,6 +868,96 @@ pub fn canonical_windows_inventory_id(value: &str) -> Option<String> {
     canonical_windows_app_id(value).map(|app| format!("win:{app}"))
 }
 
+/// Apply a complete server `categoryApp` snapshot to an already validated
+/// device-scoped policy. Non-Windows packages are ignored; malformed reserved
+/// Windows packages fail the entire update. An empty list removes assignments.
+/// The caller must establish that both snapshots belong to the same device and
+/// synchronization point; categoryApp by itself carries no device identity.
+pub fn apply_windows_category_apps(
+    policy: &mut CachedPolicy,
+    assignments: &Value,
+    device_id: &str,
+) -> Result<(), Error> {
+    family_scoped_id(Some(&Value::String(device_id.to_owned())))?;
+    let records = array(Some(assignments))?;
+    let mut ids = HashSet::new();
+    let mut apps_seen = HashSet::new();
+    let mut updates = Vec::new();
+    let mut count = 0usize;
+    for record in records {
+        let item = object(record)?;
+        if item.len() != 3 || !item.contains_key("apps") || !item.contains_key("version") {
+            return Err(Error::InvalidResponse);
+        }
+        let id = family_scoped_id(item.get("categoryId"))?;
+        let version = text(item.get("version"))?;
+        if !ids.insert(id)
+            || !policy
+                .categories
+                .iter()
+                .any(|category| category.category_id == id)
+        {
+            return Err(Error::InvalidResponse);
+        }
+        let packages = array(item.get("apps"))?;
+        count = count
+            .checked_add(packages.len())
+            .ok_or(Error::InvalidResponse)?;
+        if count > MAX_ITEMS {
+            return Err(Error::InvalidResponse);
+        }
+        let mut mapped = Vec::new();
+        for package in packages {
+            let package = text(Some(package))?;
+            if let Some(hex) = package.strip_prefix("windows.app.x") {
+                if hex.is_empty()
+                    || hex.len() % 2 != 0
+                    || !hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(Error::InvalidResponse);
+                }
+                let bytes = hex
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .map(|pair| {
+                        let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+                        digit(pair[0]) * 16 + digit(pair[1])
+                    })
+                    .collect::<Vec<_>>();
+                let app = String::from_utf8(bytes).map_err(|_| Error::InvalidResponse)?;
+                if !valid_windows_app_id(&app) || !apps_seen.insert(app.clone()) {
+                    return Err(Error::InvalidResponse);
+                }
+                mapped.push(CachedDesktopApp {
+                    platform: DesktopPlatform::Windows,
+                    bundle_id: app,
+                    device_id: device_id.to_owned(),
+                });
+            }
+        }
+        mapped.sort_by(|a, b| a.bundle_id.cmp(&b.bundle_id));
+        updates.push((id.to_owned(), version.to_owned(), mapped));
+    }
+    if ids.len() != policy.categories.len() {
+        return Err(Error::InvalidResponse);
+    }
+    for (id, version, mapped) in updates {
+        let category = policy
+            .categories
+            .iter_mut()
+            .find(|category| category.category_id == id)
+            .ok_or(Error::InvalidResponse)?;
+        category
+            .desktop_apps
+            .retain(|app| app.platform != DesktopPlatform::Windows || app.device_id != device_id);
+        category.desktop_apps.extend(mapped);
+        category.assignment_version = version;
+    }
+    Ok(())
+}
+
 /// The desktop policy parser accepts only the explicitly versioned server
 /// capability. Missing, expanded, malformed, and future versions fail closed.
 fn has_supported_desktop_sync(value: Option<&Value>) -> bool {
@@ -2092,7 +2182,9 @@ fn parse_device_signing_keys(
     };
     let devices = value.as_object().ok_or(Error::InvalidResponse)?;
     let version_valid = match devices.get("version") {
-        Some(Value::String(version)) => version.len() == 4 && version.bytes().all(|b| b.is_ascii_alphanumeric()),
+        Some(Value::String(version)) => {
+            version.len() == 4 && version.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
         Some(value) => safe_number(Some(value)).is_ok(),
         None => false,
     };
@@ -2425,6 +2517,54 @@ mod tests {
     }
 
     #[test]
+    fn windows_category_app_adapter_replaces_and_rejects_atomically() {
+        let mut policy = parse_policy_snapshot(&desktop_snapshot()).unwrap().policy;
+        let assignment = json!([{"categoryId":"CAT123", "version":"v1", "apps":["com.android.app", "windows.app.x6e6f74657061642e657865"]}]);
+        apply_windows_category_apps(&mut policy, &assignment, "DEV123").unwrap();
+        assert!(policy.categories[0]
+            .desktop_apps
+            .iter()
+            .any(|app| app.platform == DesktopPlatform::Windows && app.bundle_id == "notepad.exe"));
+        let before = policy.clone();
+        for bad in [
+            "windows.app.x",
+            "windows.app.x6",
+            "windows.app.xFF",
+            "windows.app.xff",
+            "windows.app.x4e6f74657061642e657865",
+            "windows.app.x2e657865",
+        ] {
+            let invalid = json!([{"categoryId":"CAT123", "version":"v2", "apps":[bad]}]);
+            assert_eq!(
+                apply_windows_category_apps(&mut policy, &invalid, "DEV123"),
+                Err(Error::InvalidResponse)
+            );
+            assert_eq!(policy, before);
+        }
+        assert_eq!(
+            apply_windows_category_apps(&mut policy, &json!([]), "DEV123"),
+            Err(Error::InvalidResponse)
+        );
+        let duplicate = json!([{"categoryId":"CAT123", "version":"v2", "apps":["windows.app.x6e6f74657061642e657865", "windows.app.x6e6f74657061642e657865"]}]);
+        assert_eq!(
+            apply_windows_category_apps(&mut policy, &duplicate, "DEV123"),
+            Err(Error::InvalidResponse)
+        );
+        apply_windows_category_apps(
+            &mut policy,
+            &json!([{"categoryId":"CAT123", "version":"v3", "apps":[]}]),
+            "DEV123",
+        )
+        .unwrap();
+        assert_eq!(policy.categories[0].desktop_apps.len(), 1);
+        assert_eq!(
+            policy.categories[0].desktop_apps[0].platform,
+            DesktopPlatform::Macos
+        );
+        assert_eq!(policy.categories[0].assignment_version, "v3");
+    }
+
+    #[test]
     fn windows_desktop_mapping_accepts_canonical_executable_ids() {
         let mut snapshot = desktop_snapshot();
         snapshot["desktopPolicy"]["assignments"] = json!([
@@ -2748,7 +2888,10 @@ mod tests {
             Some(None)
         );
         let server_version = json!({"version":"aB09", "data":[{"deviceId":"dev123"}]});
-        assert_eq!(parse_own_device_public_key(Some(&server_version), "dev123"), Some(None));
+        assert_eq!(
+            parse_own_device_public_key(Some(&server_version), "dev123"),
+            Some(None)
+        );
         let key = [7u8; 32];
         let present =
             json!({"version":1,"data": [{"deviceId":"dev123", "pk": BASE64.encode(key)}]});
