@@ -207,10 +207,13 @@ impl ForegroundObserverState {
 #[cfg(not(target_os = "macos"))]
 fn start_foreground_observer(_observer: &ForegroundObserverState, _server: &ServerState) {
     #[cfg(target_os = "windows")]
-    windows_runtime::start(Arc::clone(&_observer.current), ServerState {
-        connection: Arc::clone(&_server.connection),
-        store: Arc::clone(&_server.store),
-    });
+    windows_runtime::start(
+        Arc::clone(&_observer.current),
+        ServerState {
+            connection: Arc::clone(&_server.connection),
+            store: Arc::clone(&_server.store),
+        },
+    );
 }
 
 #[tauri::command]
@@ -408,7 +411,9 @@ async fn sync_server_status(
 fn sync(server: &ServerState) -> Result<ConnectionStatus, &'static str> {
     let outcome = sync_with_policy_refresh(server)?;
     if !outcome.pull_succeeded {
-        return Err(outcome.pull_error.map_or("Server synchronization failed.", |error| error.message()));
+        return Err(outcome
+            .pull_error
+            .map_or("Server synchronization failed.", |error| error.message()));
     }
     if outcome.capability_error.is_some() {
         return Err("Policy was synchronized, but desktop capability registration failed.");
@@ -834,9 +839,10 @@ mod tests {
     #[test]
     fn background_retries_unavailable_enrollment_and_busy_connection() {
         let server = ServerState {
-            connection: Arc::new(Mutex::new(ServerConnection::new(
-                Box::new(UnavailableEnrollmentStorage) as Box<dyn EnrollmentStorage>,
-            ))),
+            connection: Arc::new(Mutex::new(ServerConnection::new(Box::new(
+                UnavailableEnrollmentStorage,
+            )
+                as Box<dyn EnrollmentStorage>))),
             store: Arc::new(Mutex::new(Some(memory_store()))),
         };
         assert_eq!(background_sync_once(&server), BACKGROUND_RETRY_INTERVAL);
