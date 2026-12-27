@@ -67,7 +67,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # The hosted arm64 pool repeatedly timed out before acquiring a runner.
+        os: [macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         env:
@@ -95,6 +96,11 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: Lint native shell
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+      - name: Check Apple Silicon native targets
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --manifest-path src-tauri/Cargo.toml --all-targets --target aarch64-apple-darwin
 
   workflow-lint:
     name: CI / workflow lint
