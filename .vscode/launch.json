@@ -1,0 +1,14 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "TimeLimit Desktop (Windows)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}\\src-tauri\\target\\debug\\timelimit-desktop.exe",
+      "cwd": "${workspaceFolder}\\src-tauri",
+      "preLaunchTask": "Build TimeLimit Rust",
+      "console": "integratedTerminal"
+    }
+  ]
+}
