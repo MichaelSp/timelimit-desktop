@@ -19,6 +19,7 @@
       <form id="setup">
         <fieldset id="setup-fields">
           <legend>Connect device</legend>
+          <p>TimeLimit observes foreground apps and reports usage. Blocking can close apps and cause unsaved work to be lost.</p>
           <label for="server-url">Server base URL (HTTPS)</label>
           <input id="server-url" name="serverUrl" type="url" placeholder="https://server.example" maxlength="2048" required>
           <label for="device-name">Device name</label>
@@ -28,6 +29,14 @@
           <button type="submit">Connect</button>
         </fieldset>
       </form>
+      <section id="dashboard" aria-labelledby="dashboard-title" hidden>
+        <div class="dashboard-heading">
+          <h2 id="dashboard-title">Categories</h2>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+        <p id="dashboard-message" role="status"></p>
+        <ul id="category-list" class="category-list"></ul>
+      </section>
       <footer>Closing this window hides it. Use the tray menu to reopen or quit.</footer>
     </main>
   </body>

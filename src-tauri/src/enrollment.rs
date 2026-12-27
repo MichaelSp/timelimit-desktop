@@ -12,7 +12,10 @@ const KEYRING_SERVICE: &str = "io.timelimit.desktop";
 const INVENTORY_KEYRING_SERVICE: &str = "io.timelimit.desktop.inventory";
 
 pub(crate) trait ObservedAppStorage: Send + Sync {
-    fn load(&self, enrollment_binding: &str) -> Result<Vec<ObservedDesktopApp>, EnrollmentStorageError>;
+    fn load(
+        &self,
+        enrollment_binding: &str,
+    ) -> Result<Vec<ObservedDesktopApp>, EnrollmentStorageError>;
     fn save(
         &self,
         enrollment_binding: &str,
@@ -44,8 +47,8 @@ impl ObservedAppStorage for KeyringObservedAppStorage {
                 if value.len() > timelimit_protocol::MAX_DESKTOP_INVENTORY_BYTES {
                     return Err(EnrollmentStorageError);
                 }
-                let apps: Vec<ObservedDesktopApp> = serde_json::from_slice(&value)
-                    .map_err(|_| EnrollmentStorageError)?;
+                let apps: Vec<ObservedDesktopApp> =
+                    serde_json::from_slice(&value).map_err(|_| EnrollmentStorageError)?;
                 if apps.is_empty()
                     || apps.len() > timelimit_protocol::MAX_DESKTOP_INVENTORY_APPS
                     || apps.iter().any(|app| !app.valid())
@@ -89,7 +92,9 @@ impl ObservedAppStorage for KeyringObservedAppStorage {
             return Err(EnrollmentStorageError);
         }
         let entry = Self::entry(binding)?;
-        entry.set_secret(&encoded).map_err(|_| EnrollmentStorageError)?;
+        entry
+            .set_secret(&encoded)
+            .map_err(|_| EnrollmentStorageError)?;
         if entry.get_secret().map_err(|_| EnrollmentStorageError)? != encoded {
             return Err(EnrollmentStorageError);
         }
@@ -161,7 +166,13 @@ mod observed_app_tests {
 
     impl ObservedAppStorage for MemoryStorage {
         fn load(&self, binding: &str) -> Result<Vec<ObservedDesktopApp>, EnrollmentStorageError> {
-            Ok(self.entries.lock().unwrap().get(binding).cloned().unwrap_or_default())
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .get(binding)
+                .cloned()
+                .unwrap_or_default())
         }
 
         fn save(
@@ -190,11 +201,11 @@ mod observed_app_tests {
     #[test]
     fn observed_apps_accumulate_restore_and_stay_enrollment_bound() {
         let storage = MemoryStorage::default();
-        let first = record_observed_app(&storage, &"a".repeat(64), observation("com.example.one"))
-            .unwrap();
+        let first =
+            record_observed_app(&storage, &"a".repeat(64), observation("com.example.one")).unwrap();
         assert_eq!(first.len(), 1);
-        let second = record_observed_app(&storage, &"a".repeat(64), observation("com.example.two"))
-            .unwrap();
+        let second =
+            record_observed_app(&storage, &"a".repeat(64), observation("com.example.two")).unwrap();
         assert_eq!(second.len(), 2);
         let reopened = MemoryStorage {
             entries: Arc::clone(&storage.entries),
@@ -202,23 +213,45 @@ mod observed_app_tests {
         };
         assert_eq!(reopened.load(&"a".repeat(64)).unwrap(), second);
         assert!(storage.load(&"b".repeat(64)).unwrap().is_empty());
-        assert_eq!(record_observed_app(&storage, &"a".repeat(64), observation("com.example.one")).unwrap().len(), 2);
+        assert_eq!(
+            record_observed_app(&storage, &"a".repeat(64), observation("com.example.one"))
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn observed_apps_reject_bounds_and_failed_persistence() {
-        let storage = MemoryStorage { fail_save: true, ..MemoryStorage::default() };
-        assert!(record_observed_app(&storage, &"a".repeat(64), observation("com.example.one")).is_err());
-        assert!(record_observed_app(&MemoryStorage::default(), &"x".repeat(64), observation("com.example.one")).is_err());
+        let storage = MemoryStorage {
+            fail_save: true,
+            ..MemoryStorage::default()
+        };
+        assert!(
+            record_observed_app(&storage, &"a".repeat(64), observation("com.example.one")).is_err()
+        );
+        assert!(record_observed_app(
+            &MemoryStorage::default(),
+            &"x".repeat(64),
+            observation("com.example.one")
+        )
+        .is_err());
         let too_many = MemoryStorage::default();
         for index in 0..timelimit_protocol::MAX_DESKTOP_INVENTORY_APPS {
-            record_observed_app(&too_many, &"a".repeat(64), observation(&format!("app.example.{index}"))).unwrap();
+            record_observed_app(
+                &too_many,
+                &"a".repeat(64),
+                observation(&format!("app.example.{index}")),
+            )
+            .unwrap();
         }
-        assert!(record_observed_app(&too_many, &"a".repeat(64), observation("app.example.extra")).is_err());
+        assert!(
+            record_observed_app(&too_many, &"a".repeat(64), observation("app.example.extra"))
+                .is_err()
+        );
 
         let persisted = MemoryStorage::default();
-        record_observed_app(&persisted, &"a".repeat(64), observation("com.example.kept"))
-            .unwrap();
+        record_observed_app(&persisted, &"a".repeat(64), observation("com.example.kept")).unwrap();
         let failing_reopen = MemoryStorage {
             entries: Arc::clone(&persisted.entries),
             fail_save: true,
@@ -276,7 +309,10 @@ mod observed_app_tests {
 
         let mut nonce = [0_u8; 32];
         getrandom::getrandom(&mut nonce).expect("OS randomness");
-        let binding = nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let binding = nonce
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let entry = KeyringObservedAppStorage::entry(&binding).unwrap();
         assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
         let executable = std::env::current_exe().expect("test executable");

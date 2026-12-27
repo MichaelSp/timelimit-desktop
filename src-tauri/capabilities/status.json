@@ -3,5 +3,5 @@
   "description": "Read local status, foreground observer status, enroll and pull server status from the bundled main window only. Native Rust owns device credentials and networking.",
   "local": true,
   "windows": ["main"],
-  "permissions": ["allow-get-status", "allow-get-foreground-app", "allow-get-connection-status", "allow-register-device", "allow-sync-server-status"]
+  "permissions": ["allow-get-status", "allow-get-foreground-app", "allow-get-connection-status", "allow-get-category-dashboard", "allow-register-device", "allow-sync-server-status"]
 }

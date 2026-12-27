@@ -1,0 +1,34 @@
+name-template: 'v$RESOLVED_VERSION'
+tag-template: 'v$RESOLVED_VERSION'
+include-commits: true
+change-title-escapes: '\<*_&'
+no-changes-template: '* No changes since the last release.'
+template: |
+  ## Changes
+
+  $CHANGES
+
+categories:
+  - title: Breaking changes
+    semver-increment: major
+    exclusive: true
+    when:
+      conventional:
+        breaking: true
+  - title: Features
+    semver-increment: minor
+    exclusive: true
+    when:
+      conventional:
+        type: feat
+  - title: Fixes and performance
+    semver-increment: patch
+    exclusive: true
+    when:
+      conventional:
+        types: [fix, perf]
+  - title: Other changes
+    semver-increment: patch
+    exclusive: true
+    when:
+      conventional: true

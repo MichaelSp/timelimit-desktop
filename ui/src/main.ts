@@ -1,3 +1,12 @@
+interface CategoryDashboard {
+  categories: {
+    id: string;
+    name: string;
+    used_millis: number | null;
+    remaining_millis: number | null;
+  }[];
+}
+
 interface ConnectionStatus {
   registered: boolean;
   serverUrl: string | null;
@@ -24,10 +33,60 @@ function showMessage(text: string, kind: "success" | "error" | "info"): void {
   message.dataset.kind = kind;
 }
 
+const dashboard = document.getElementById("dashboard") as HTMLElement;
+const dashboardMessage = document.getElementById("dashboard-message") as HTMLParagraphElement;
+const categoryList = document.getElementById("category-list") as HTMLUListElement;
+const refreshButton = document.getElementById("refresh") as HTMLButtonElement;
+
+function formatDuration(millis: number, roundUp: boolean): string {
+  const minutes = (roundUp ? Math.ceil : Math.floor)(Math.max(0, millis) / 60_000);
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+  if (hours === 0) return `${remainder} min`;
+  return remainder === 0 ? `${hours} hr` : `${hours} hr ${remainder} min`;
+}
+
+function renderCategories(data: CategoryDashboard): void {
+  categoryList.replaceChildren();
+  for (const category of data.categories) {
+    const item = document.createElement("li");
+    const name = document.createElement("h3");
+    name.textContent = category.name;
+    const usage = document.createElement("p");
+    const remaining = category.remaining_millis === null
+      ? "No time limits"
+      : `${formatDuration(category.remaining_millis, true)} remaining`;
+    const used = category.used_millis === null
+      ? "Usage unavailable"
+      : `${formatDuration(category.used_millis, false)} used`;
+    usage.textContent = `${used} · ${remaining}`;
+    item.append(name, usage);
+    categoryList.append(item);
+  }
+  dashboardMessage.textContent = data.categories.length === 0 ? "No categories available." : "";
+}
+
+
+async function loadCategories(): Promise<void> {
+  if (!window.__TAURI__) return;
+  refreshButton.disabled = true;
+  categoryList.replaceChildren();
+  dashboardMessage.textContent = "Loading categories...";
+  try {
+    renderCategories(await window.__TAURI__.core.invoke<CategoryDashboard>("get_category_dashboard"));
+  } catch (error) {
+    dashboardMessage.textContent = "Unable to load categories: " + errorText(error);
+  } finally { refreshButton.disabled = false; }
+}
+
+refreshButton.addEventListener("click", () => void loadCategories());
+
 function showStatus(status: ConnectionStatus): void {
   setup.hidden = status.registered;
   connected.hidden = !status.registered;
+  dashboard.hidden = !status.registered;
   if (status.registered) {
+    void loadCategories();
     details.textContent = `Server: ${status.serverUrl ?? "unknown"}. ${status.lastSyncUnixSeconds === null ? "No successful sync recorded yet." : `Last successful sync: ${new Date(status.lastSyncUnixSeconds * 1000).toLocaleString()}.`}`;
     if (status.lastError) showMessage(`Device registered, but synchronization reported: ${status.lastError}`, "error");
     else if (status.lastSyncUnixSeconds === null) showMessage("Device registered. Synchronization has not yet been confirmed.", "info");

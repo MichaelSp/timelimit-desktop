@@ -4,6 +4,7 @@ fn main() {
             "get_status",
             "get_foreground_app",
             "get_connection_status",
+            "get_category_dashboard",
             "register_device",
             "sync_server_status",
         ]),
