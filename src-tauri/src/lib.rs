@@ -59,6 +59,8 @@ struct ServerState {
 #[cfg(target_os = "macos")]
 const OBSERVER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(not(target_os = "macos"))]
+const BACKGROUND_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -622,40 +624,44 @@ fn initialize_server_state_at(
 }
 
 #[cfg(not(target_os = "macos"))]
+fn background_sync_once(server: &ServerState) -> Duration {
+    // Recheck protected storage even when startup restoration failed.
+    match server.connection.try_lock() {
+        Ok(mut connection) => {
+            connection.reload_enrollment();
+            let status = connection.status();
+            if !status.registered {
+                return if status.credential_storage
+                    == timelimit_protocol::CredentialStorageStatus::Ready
+                {
+                    BACKGROUND_SYNC_INTERVAL
+                } else {
+                    BACKGROUND_RETRY_INTERVAL
+                };
+            }
+        }
+        Err(_) => return BACKGROUND_RETRY_INTERVAL,
+    }
+    match sync_with_policy_refresh(server) {
+        Ok(outcome) if outcome.pull_succeeded && outcome.capability_error.is_none() => {
+            BACKGROUND_SYNC_INTERVAL
+        }
+        _ => BACKGROUND_RETRY_INTERVAL,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn start_background_sync(server: &ServerState) {
-    let connection = Arc::clone(&server.connection);
-    let store = Arc::clone(&server.store);
+    let server = ServerState {
+        connection: Arc::clone(&server.connection),
+        store: Arc::clone(&server.store),
+    };
     let _ = thread::Builder::new()
         .name("server-sync".to_owned())
         .spawn(move || loop {
-            if let (Ok(mut connection), Ok(transport)) =
-                (connection.try_lock(), HttpTransport::new())
-            {
-                if connection.status().registered {
-                    if let Some(binding) = connection.policy_enrollment_binding().map(str::to_owned)
-                    {
-                        let sync_result =
-                            sync_with_durable_requests(&mut connection, &transport, &store);
-                        match sync_result {
-                            Ok(snapshot) => {
-                                let _ = persist_policy_snapshot(&store, &binding, snapshot);
-                            }
-                            Err(
-                                timelimit_protocol::Error::InvalidResponse
-                                | timelimit_protocol::Error::ResponseTooLarge,
-                            ) => {
-                                let _ = invalidate_policy_snapshot(&store, &binding);
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    let _ = register_desktop_capability(&mut connection, &transport, &store);
-                }
-            }
-            thread::sleep(BACKGROUND_SYNC_INTERVAL);
+            thread::sleep(background_sync_once(&server));
         });
 }
-
 // Small monochrome T; no file access or external icon assets needed.
 fn tray_icon() -> Image<'static> {
     let mut rgba = vec![0; 16 * 16 * 4];
