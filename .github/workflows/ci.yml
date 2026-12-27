@@ -118,7 +118,7 @@ jobs:
           go-version: '1.27.x'
           cache: false
       - name: Lint GitHub Actions workflows
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: Validate Renovate configuration
         run: npx --yes --package renovate@45 -- renovate-config-validator --strict
       - name: Validate conventional pull request title
