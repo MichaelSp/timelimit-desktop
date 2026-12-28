@@ -911,6 +911,15 @@ mod tests {
             dashboard["categories"].as_array().unwrap().len(),
             categories.len()
         );
+        eprintln!(
+            "dashboard_zero_remaining={}",
+            dashboard["categories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["remaining_millis"] == 0)
+                .count()
+        );
     }
     use std::panic::{catch_unwind, AssertUnwindSafe};
 

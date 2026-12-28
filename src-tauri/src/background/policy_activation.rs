@@ -189,8 +189,21 @@ pub(super) fn category_dashboard(
             .filter(|item| item.day == day && item.start_minute == 0 && item.end_minute == 1439)
             .map(|item| item.used_ms)
             .max();
-        let remaining_millis = category_remaining(category, time)?
-            .map(|remaining| remaining.including_extra_time_ms());
+        let limits_disabled = time.now_upper_bound_unix_ms < category.disable_limits_until_ms;
+        let minute = (time.day_of_week * 1_440 + time.minute_of_day) as u64;
+        let blocked = (category.temp_blocked
+            && (category.temp_block_time_ms == 0
+                || time.now_lower_bound_unix_ms <= category.temp_block_time_ms))
+            || (!limits_disabled
+                && category
+                    .blocked_minute_ranges
+                    .iter()
+                    .any(|range| range.start_minute <= minute && minute < range.end_minute));
+        let remaining_millis = if blocked {
+            Some(0)
+        } else {
+            category_remaining(category, time)?.map(|remaining| remaining.including_extra_time_ms())
+        };
         categories.push(CategoryDashboardItem {
             id: category.category_id.clone(),
             name: category.title.clone(),
@@ -949,6 +962,19 @@ mod tests {
                 .unwrap();
         assert_eq!(result["categories"][0]["used_millis"], 15_000);
         assert_eq!(result["categories"][0]["remaining_millis"], 65_000);
+    }
+
+    #[test]
+    fn dashboard_reports_zero_remaining_for_blocked_category_without_time_limit() {
+        let clock = trusted_clock(8_640_000_000, 0);
+        let mut policy = snapshot();
+        policy.received_at_unix_seconds = 8_640_000;
+        policy.policy.categories[0].rules.clear();
+        policy.policy.categories[0].temp_blocked = true;
+        let result =
+            serde_json::to_value(category_dashboard(&policy, BINDING, &clock, 100).unwrap())
+                .unwrap();
+        assert_eq!(result["categories"][0]["remaining_millis"], 0);
     }
 
     #[test]

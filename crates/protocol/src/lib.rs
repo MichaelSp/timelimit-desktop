@@ -1398,6 +1398,8 @@ pub struct Connection<S: EnrollmentStorage> {
     last_error: Option<Error>,
     credential_storage: CredentialStorageStatus,
     desktop_sync_v1: bool,
+    #[cfg(target_os = "windows")]
+    android_standard_upload: bool,
     trusted_clock: Option<clock::TrustedClock>,
     own_device_public_key: Option<Option<[u8; 32]>>,
     public_key_upload_receipt: Option<String>,
@@ -1433,6 +1435,8 @@ impl<S: EnrollmentStorage> Connection<S> {
             last_error: None,
             credential_storage: CredentialStorageStatus::Ready,
             desktop_sync_v1: false,
+            #[cfg(target_os = "windows")]
+            android_standard_upload: false,
             trusted_clock: None,
             own_device_public_key: None,
             public_key_upload_receipt: None,
@@ -1621,6 +1625,10 @@ impl<S: EnrollmentStorage> Connection<S> {
         store: &mut Store,
         monotonic_ms: Option<&mut dyn FnMut() -> u64>,
     ) -> Result<PolicySnapshot, Error> {
+        #[cfg(target_os = "windows")]
+        if monotonic_ms.is_some() {
+            self.android_standard_upload = true;
+        }
         let binding = self
             .enrollment
             .as_ref()
@@ -2336,32 +2344,36 @@ impl<S: EnrollmentStorage> Connection<S> {
                 }))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let response: Value = request(
-            transport,
-            &enrollment.server,
-            "sync/push-actions",
-            json!({
-                "deviceAuthToken": enrollment.token.as_str(),
-                "actions": actions,
-                "desktopCheckpoint": { "id": id, "payloadSha256": payload_sha256 }
-            }),
-        )?;
+        let mut body = json!({
+            "deviceAuthToken": enrollment.token.as_str(),
+            "actions": actions,
+        });
+        #[cfg(target_os = "windows")]
+        let standard_upload = self.android_standard_upload;
+        #[cfg(not(target_os = "windows"))]
+        let standard_upload = false;
+        if !standard_upload {
+            body["desktopCheckpoint"] = json!({ "id": id, "payloadSha256": payload_sha256 });
+        }
+        let response: Value = request(transport, &enrollment.server, "sync/push-actions", body)?;
         if response.get("shouldDoFullSync").and_then(Value::as_bool) != Some(false) {
             return Err(Error::DesktopSyncUnavailable);
         }
-        let receipt = response
-            .get("desktopReceipt")
-            .and_then(Value::as_object)
-            .ok_or(Error::InvalidResponse)?;
-        let receipt_id = receipt.get("id").and_then(Value::as_str);
-        let receipt_hash = receipt.get("payloadSha256").and_then(Value::as_str);
-        let accepted = receipt.get("acceptedThrough").and_then(Value::as_u64);
-        if receipt.len() != 3
-            || receipt_id != Some(id.as_str())
-            || receipt_hash != Some(payload_sha256.as_str())
-            || accepted != Some(target.action_number)
-        {
-            return Err(Error::InvalidResponse);
+        if !standard_upload {
+            let receipt = response
+                .get("desktopReceipt")
+                .and_then(Value::as_object)
+                .ok_or(Error::InvalidResponse)?;
+            let receipt_id = receipt.get("id").and_then(Value::as_str);
+            let receipt_hash = receipt.get("payloadSha256").and_then(Value::as_str);
+            let accepted = receipt.get("acceptedThrough").and_then(Value::as_u64);
+            if receipt.len() != 3
+                || receipt_id != Some(id.as_str())
+                || receipt_hash != Some(payload_sha256.as_str())
+                || accepted != Some(target.action_number)
+            {
+                return Err(Error::InvalidResponse);
+            }
         }
         store
             .acknowledge_desktop_batch(&enrollment.policy_binding, &batch)
@@ -2925,6 +2937,59 @@ mod tests {
                 .health,
             PolicyHealth::UnsupportedPolicy
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn standard_android_upload_acknowledges_only_unambiguous_response() {
+        struct AndroidUpload(bool);
+        impl Transport for AndroidUpload {
+            fn post(&self, _: Url, body: Value) -> Result<HttpResponse, Error> {
+                assert!(body.get("desktopCheckpoint").is_none());
+                assert_eq!(body["actions"].as_array().unwrap().len(), 1);
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&json!({"shouldDoFullSync":self.0})).unwrap(),
+                })
+            }
+        }
+        let registration = RetryTransport::default();
+        let mut connection = Connection::new(TestStorage);
+        connection
+            .register(
+                &registration,
+                "http://localhost:8080",
+                "code",
+                "name",
+                "model",
+            )
+            .unwrap();
+        connection.android_standard_upload = true;
+        let binding = connection.policy_enrollment_binding().unwrap().to_owned();
+        let mut store = Store::new(
+            SqliteConnection::open_in_memory().unwrap(),
+            Limits {
+                max_pending: 64,
+                max_payload_bytes: 800 * 1024,
+            },
+        )
+        .unwrap();
+        connection
+            .queue_supplied_daily_usage_delta(&mut store, "ABC123", 20_000, "interval-1", 1_000, 0)
+            .unwrap();
+        connection
+            .transmit_desktop_outbox(&AndroidUpload(false), &mut store)
+            .unwrap();
+        assert!(store.pending_desktop_actions(&binding).unwrap().is_empty());
+        assert_eq!(store.local_usage_effects(&binding).unwrap().len(), 1);
+        connection
+            .queue_supplied_daily_usage_delta(&mut store, "ABC123", 20_000, "interval-2", 1_000, 0)
+            .unwrap();
+        assert_eq!(
+            connection.transmit_desktop_outbox(&AndroidUpload(true), &mut store),
+            Err(Error::DesktopSyncUnavailable)
+        );
+        assert_eq!(store.pending_desktop_actions(&binding).unwrap().len(), 1);
     }
 
     #[cfg(target_os = "windows")]
