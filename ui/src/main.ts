@@ -37,6 +37,8 @@ const dashboard = document.getElementById("dashboard") as HTMLElement;
 const dashboardMessage = document.getElementById("dashboard-message") as HTMLParagraphElement;
 const categoryList = document.getElementById("category-list") as HTMLUListElement;
 const refreshButton = document.getElementById("refresh") as HTMLButtonElement;
+let categoriesLoading = false;
+let isRegistered = false;
 
 function formatDuration(millis: number, roundUp: boolean): string {
   const minutes = (roundUp ? Math.ceil : Math.floor)(Math.max(0, millis) / 60_000);
@@ -68,20 +70,33 @@ function renderCategories(data: CategoryDashboard): void {
 
 
 async function loadCategories(): Promise<void> {
-  if (!window.__TAURI__) return;
+  if (!window.__TAURI__ || !isRegistered || categoriesLoading) return;
+  categoriesLoading = true;
   refreshButton.disabled = true;
-  categoryList.replaceChildren();
-  dashboardMessage.textContent = "Loading categories...";
+  if (categoryList.childElementCount === 0) dashboardMessage.textContent = "Loading categories...";
   try {
-    renderCategories(await window.__TAURI__.core.invoke<CategoryDashboard>("get_category_dashboard"));
+    const data = await window.__TAURI__.core.invoke<CategoryDashboard>("get_category_dashboard");
+    if (isRegistered) renderCategories(data);
   } catch (error) {
-    dashboardMessage.textContent = "Unable to load categories: " + errorText(error);
-  } finally { refreshButton.disabled = false; }
+    if (isRegistered) {
+      if (errorText(error) === "Server operation in progress or unavailable.") {
+        dashboardMessage.textContent = "Updating categories…";
+      } else {
+        categoryList.replaceChildren();
+        dashboardMessage.textContent = "Unable to load categories: " + errorText(error);
+      }
+    }
+  } finally {
+    categoriesLoading = false;
+    refreshButton.disabled = false;
+  }
 }
 
 refreshButton.addEventListener("click", () => void loadCategories());
+window.setInterval(() => void loadCategories(), 5000);
 
 function showStatus(status: ConnectionStatus): void {
+  isRegistered = status.registered;
   setup.hidden = status.registered;
   connected.hidden = !status.registered;
   dashboard.hidden = !status.registered;

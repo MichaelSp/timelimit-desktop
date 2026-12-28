@@ -263,10 +263,9 @@ fn get_category_dashboard(
         .policy_enrollment_binding()
         .ok_or("Category dashboard unavailable.")?
         .to_owned();
-    let clock = connection
-        .trusted_clock()
-        .cloned()
-        .ok_or("Category dashboard unavailable.")?;
+    let clock = connection.trusted_clock().cloned().ok_or(
+        "Waiting for a synchronized policy and trusted server time. Use Sync status to retry.",
+    )?;
     let mut store_guard = store
         .store
         .lock()
@@ -277,7 +276,7 @@ fn get_category_dashboard(
     let mut snapshot = local_store
         .policy_snapshot()
         .map_err(|_| "Category dashboard unavailable.")?
-        .ok_or("Category dashboard unavailable.")?;
+        .ok_or("No category policy has been synchronized yet. Use Sync status to retry.")?;
     let usage_effects = local_store
         .local_usage_effects(&binding)
         .map_err(|_| "Category dashboard unavailable.")?;
@@ -290,7 +289,7 @@ fn get_category_dashboard(
         &clock,
         monotonic::unix_ms(),
     )
-    .ok_or("Category dashboard unavailable.")?;
+    .ok_or("Category policy is unavailable or out of date. Use Sync status to retry.")?;
     serde_json::to_value(dashboard).map_err(|_| "Category dashboard unavailable.")
 }
 
