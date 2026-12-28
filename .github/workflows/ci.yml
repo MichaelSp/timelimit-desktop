@@ -48,9 +48,9 @@ jobs:
           GIT_CONFIG_VALUE_0: sha256
         with:
           persist-credentials: false
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 22
+          node-version: 26
       - name: Install UI dependencies
         working-directory: ui
         run: npm ci
@@ -67,7 +67,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # The hosted arm64 pool repeatedly timed out before acquiring a runner.
+        os: [macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         env:
@@ -76,9 +77,9 @@ jobs:
           GIT_CONFIG_VALUE_0: sha256
         with:
           persist-credentials: false
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 22
+          node-version: 26
       - name: Install UI dependencies for native tests
         working-directory: ui
         run: npm ci
@@ -95,6 +96,11 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: Lint native shell
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+      - name: Check Apple Silicon native targets
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --manifest-path src-tauri/Cargo.toml --all-targets --target aarch64-apple-darwin
 
   workflow-lint:
     name: CI / workflow lint
@@ -112,7 +118,7 @@ jobs:
           go-version: '1.27.x'
           cache: false
       - name: Lint GitHub Actions workflows
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: Validate Renovate configuration
         run: npx --yes --package renovate@45 -- renovate-config-validator --strict
       - name: Validate conventional pull request title

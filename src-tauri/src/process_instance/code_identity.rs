@@ -532,7 +532,25 @@ mod tests {
 
     #[test]
     fn native_process_code_identity_is_revalidated_when_signed() {
-        let pid = std::process::id();
+        use std::process::{Child, Command, Stdio};
+
+        // Intel macOS can run unsigned Cargo test binaries. Use a signed
+        // system executable and keep it alive on an empty pipe instead.
+        struct SignedFixture(Child);
+        impl Drop for SignedFixture {
+            fn drop(&mut self) {
+                // wait closes the child's stdin first, so cat sees EOF even
+                // if an assertion panics and unwinds the test.
+                let _ = self.0.wait();
+            }
+        }
+        let fixture = SignedFixture(
+            Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("start signed macOS fixture"),
+        );
+        let pid = fixture.0.id();
         let started = std::time::Instant::now();
         let evidence = Evidence::capture_process(pid, None).expect("native process identity");
         let capture_elapsed = started.elapsed();
