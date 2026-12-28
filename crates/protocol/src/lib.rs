@@ -1762,13 +1762,7 @@ impl<S: EnrollmentStorage> Connection<S> {
                     }
                 };
                 #[cfg(target_os = "windows")]
-                if snapshot.health == PolicyHealth::Ready && snapshot.clock_sample.is_some() {
-                    merge_windows_assignments(
-                        &mut snapshot.policy,
-                        &data,
-                        &enrollment.own_device_id,
-                    )?;
-                }
+                apply_windows_snapshot(&mut snapshot, &data, &enrollment.own_device_id)?;
                 snapshot.reconcile_through = reconcile_through;
                 snapshot.captured_usage_frontier = captured_usage_frontier;
                 if let (Some(clock), Some(start), Some(received)) =
@@ -2381,6 +2375,30 @@ fn parse_device_signing_keys(
 }
 
 #[cfg(any(test, target_os = "windows"))]
+fn apply_windows_snapshot(
+    snapshot: &mut PolicySnapshot,
+    data: &Value,
+    device: &str,
+) -> Result<(), Error> {
+    // A valid typed policy with no native assignments starts inactive.
+    // Only a timed, supported snapshot can acquire Android-side mappings.
+    if snapshot.clock_sample.is_none() || snapshot.health == PolicyHealth::UnsupportedPolicy {
+        return Ok(());
+    }
+    merge_windows_assignments(&mut snapshot.policy, data, device)?;
+    if snapshot
+        .policy
+        .categories
+        .iter()
+        .flat_map(|c| &c.desktop_apps)
+        .any(|app| app.platform == DesktopPlatform::Windows && app.device_id == device)
+    {
+        snapshot.health = PolicyHealth::Ready;
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "windows"))]
 fn merge_windows_assignments(
     policy: &mut CachedPolicy,
     data: &Value,
@@ -2686,6 +2704,27 @@ mod tests {
         assert_eq!(
             parse_policy_snapshot(&empty).unwrap().health,
             PolicyHealth::Inactive
+        );
+    }
+
+    #[test]
+    fn windows_mapping_activates_only_a_supported_timed_snapshot() {
+        let mut data = desktop_snapshot();
+        data["desktopPolicy"]["assignments"] = json!([]);
+        data["categoryApp"][0]["apps"] = json!(["windows.app.x6e6f74657061642e657865"]);
+        let mut legacy = parse_policy_snapshot(&data).unwrap();
+        apply_windows_snapshot(&mut legacy, &data, "DEV123").unwrap();
+        assert_eq!(legacy.health, PolicyHealth::Inactive);
+        data["desktopPolicy"]["version"] = json!(2);
+        data["desktopPolicy"]["timeZone"] = json!("Europe/Berlin");
+        data["desktopPolicy"]["serverTimeMs"] = json!(1_800_000_000_000_u64);
+        let mut timed = parse_policy_snapshot(&data).unwrap();
+        assert_eq!(timed.health, PolicyHealth::Inactive);
+        apply_windows_snapshot(&mut timed, &data, "DEV123").unwrap();
+        assert_eq!(timed.health, PolicyHealth::Ready);
+        assert_eq!(
+            timed.policy.categories[0].desktop_apps[0].bundle_id,
+            "notepad.exe"
         );
     }
 
@@ -3586,6 +3625,7 @@ mod tests {
                 let mut snapshot = full_snapshot();
                 snapshot["categoryBase"][0]["childId"] = json!("childx");
                 snapshot["categoryBase"][0]["categoryId"] = json!("catxxx");
+                snapshot["categoryApp"][0]["categoryId"] = json!("catxxx");
                 snapshot["rules"][0]["categoryId"] = json!("catxxx");
                 snapshot["usedTimes"][0]["categoryId"] = json!("catxxx");
                 let sample = self.samples.borrow_mut().remove(0);
