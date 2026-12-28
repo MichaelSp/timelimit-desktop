@@ -27,7 +27,7 @@ zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
-dirs = "6"
+dirs = "7"
 libc = "0.2"
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["libc", "NSRunningApplication", "NSWorkspace"] }
