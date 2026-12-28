@@ -899,6 +899,7 @@ mod tests {
             health: PolicyHealth::Ready,
             policy: CachedPolicy {
                 categories: vec![CachedCategory {
+                    session_durations: vec![],
                     category_id: "cat001".into(),
                     title: "Study".into(),
                     base_version: "1".into(),
@@ -918,6 +919,8 @@ mod tests {
                         device_id: "dev001".into(),
                     }],
                     rules: vec![CachedRule {
+                        session_duration_ms: 0,
+                        session_pause_ms: 0,
                         rule_id: "r1".into(),
                         expires_at_ms: None,
                         extra_time: false,
@@ -1092,6 +1095,8 @@ mod tests {
             device_id: "dev001".into(),
         });
         reordered.rules.push(CachedRule {
+            session_duration_ms: 0,
+            session_pause_ms: 0,
             rule_id: "r0".into(),
             expires_at_ms: None,
             extra_time: false,
@@ -1498,6 +1503,8 @@ mod tests {
         let mut policy = snapshot();
         policy.policy.categories[0].extra_time_ms = 5_000;
         policy.policy.categories[0].rules.push(CachedRule {
+            session_duration_ms: 0,
+            session_pause_ms: 0,
             rule_id: "extra".into(),
             expires_at_ms: None,
             extra_time: true,

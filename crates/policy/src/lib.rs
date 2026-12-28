@@ -147,6 +147,210 @@ mod calendar_tests {
     }
 }
 
+/// Android-compatible session-limit arithmetic. This does not account usage,
+/// persist session history, or make an unsupported policy enforceable.
+pub mod session_duration {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum InvalidData {
+        DayMask,
+        Minute,
+        Duration,
+        Timestamp,
+        DayOfWeek,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Rule {
+        day_mask: u8,
+        start: u16,
+        end: u16,
+        maximum_ms: u32,
+        pause_ms: u32,
+        expires_at_ms: Option<u64>,
+    }
+
+    impl Rule {
+        /// Android enables a session rule only when both durations are positive.
+        pub fn new(
+            day_mask: i32,
+            start: i32,
+            end: i32,
+            maximum_ms: i32,
+            pause_ms: i32,
+            expires_at_ms: Option<u64>,
+        ) -> Result<Self, InvalidData> {
+            if !(0..=127).contains(&day_mask) {
+                return Err(InvalidData::DayMask);
+            }
+            let (start, end) = minutes(start, end)?;
+            if maximum_ms < 0 || pause_ms < 0 {
+                return Err(InvalidData::Duration);
+            }
+            if expires_at_ms.is_some_and(|v| v == 0 || v > 9_007_199_254_740_991) {
+                return Err(InvalidData::Timestamp);
+            }
+            Ok(Self {
+                day_mask: day_mask as u8,
+                start,
+                end,
+                maximum_ms: maximum_ms as u32,
+                pause_ms: pause_ms as u32,
+                expires_at_ms,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct History {
+        start: u16,
+        end: u16,
+        maximum_ms: u32,
+        pause_ms: u32,
+        last_usage_ms: u64,
+        duration_ms: u64,
+    }
+
+    impl History {
+        pub fn new(
+            start: i32,
+            end: i32,
+            maximum_ms: i32,
+            pause_ms: i32,
+            last_usage_ms: i64,
+            duration_ms: i64,
+        ) -> Result<Self, InvalidData> {
+            let (start, end) = minutes(start, end)?;
+            if maximum_ms <= 0 || pause_ms <= 0 || duration_ms < 0 {
+                return Err(InvalidData::Duration);
+            }
+            let last_usage_ms = u64::try_from(last_usage_ms).map_err(|_| InvalidData::Timestamp)?;
+            Ok(Self {
+                start,
+                end,
+                maximum_ms: maximum_ms as u32,
+                pause_ms: pause_ms as u32,
+                last_usage_ms,
+                duration_ms: duration_ms as u64,
+            })
+        }
+    }
+
+    fn minutes(start: i32, end: i32) -> Result<(u16, u16), InvalidData> {
+        if start < 0 || end > 1439 || start > end {
+            return Err(InvalidData::Minute);
+        }
+        Ok((start as u16, end as u16))
+    }
+
+    /// `now_lower_ms` is the lower bound of trusted time: a pause or expiry is
+    /// treated as complete only once it has certainly elapsed. History must be
+    /// complete for this category, including unreconciled local usage.
+    pub fn remaining(
+        rules: &[Rule],
+        history: &[History],
+        day_of_week: i32,
+        minute_of_day: i32,
+        now_lower_ms: u64,
+    ) -> Result<Option<u64>, InvalidData> {
+        if !(0..=6).contains(&day_of_week) {
+            return Err(InvalidData::DayOfWeek);
+        }
+        minutes(minute_of_day, minute_of_day)?;
+        if now_lower_ms > i64::MAX as u64 {
+            return Err(InvalidData::Timestamp);
+        }
+        let mut result: Option<u64> = None;
+        for rule in rules {
+            if rule.maximum_ms == 0
+                || rule.pause_ms == 0
+                || rule
+                    .expires_at_ms
+                    .is_some_and(|expiry| expiry <= now_lower_ms)
+                || rule.day_mask & (1 << day_of_week) == 0
+                || minute_of_day < i32::from(rule.start)
+                || minute_of_day > i32::from(rule.end)
+            {
+                continue;
+            }
+            let limit = history
+                .iter()
+                .filter(|item| {
+                    item.start >= rule.start
+                        && item.end <= rule.end
+                        && item.maximum_ms >= rule.maximum_ms
+                        && item.pause_ms <= rule.pause_ms
+                        && item.last_usage_ms.saturating_add(u64::from(rule.pause_ms))
+                            > now_lower_ms
+                })
+                .map(|item| u64::from(item.maximum_ms).saturating_sub(item.duration_ms))
+                .min()
+                .unwrap_or(u64::from(rule.maximum_ms));
+            result = Some(result.map_or(limit, |old| old.min(limit)));
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod session_duration_tests {
+    use super::session_duration::{remaining, History, InvalidData, Rule};
+
+    fn rule(max: i32, pause: i32) -> Rule {
+        Rule::new(1, 60, 120, max, pause, None).unwrap()
+    }
+
+    #[test]
+    fn pause_boundary_and_trusted_lower_bound() {
+        let history = [History::new(60, 120, 100, 30, 1_000, 100).unwrap()];
+        assert_eq!(
+            remaining(&[rule(100, 30)], &history, 0, 60, 1_029),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            remaining(&[rule(100, 30)], &history, 0, 120, 1_030),
+            Ok(Some(100))
+        );
+        assert_eq!(
+            remaining(&[rule(100, 30)], &history, 0, 121, 1_029),
+            Ok(None)
+        );
+        assert_eq!(
+            remaining(&[rule(100, 30)], &history, 1, 60, 1_029),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn android_matching_uses_slot_maximum_and_restrictive_intersection() {
+        let history = [
+            History::new(70, 100, 150, 20, 1_000, 110).unwrap(),
+            History::new(59, 100, 100, 20, 1_000, 100).unwrap(),
+            History::new(70, 100, 99, 20, 1_000, 99).unwrap(),
+            History::new(70, 100, 100, 31, 1_000, 100).unwrap(),
+        ];
+        assert_eq!(
+            remaining(&[rule(100, 30)], &history, 0, 70, 1_001),
+            Ok(Some(40))
+        );
+        assert_eq!(
+            remaining(&[rule(100, 30), rule(25, 10)], &history, 0, 70, 1_001),
+            Ok(Some(25))
+        );
+    }
+
+    #[test]
+    fn disabled_expired_and_invalid_inputs() {
+        let disabled = [rule(0, 30), rule(100, 0)];
+        assert_eq!(remaining(&disabled, &[], 0, 60, 0), Ok(None));
+        let expiring = Rule::new(1, 60, 120, 100, 30, Some(1000)).unwrap();
+        assert_eq!(remaining(&[expiring], &[], 0, 60, 999), Ok(Some(100)));
+        assert_eq!(remaining(&[expiring], &[], 0, 60, 1000), Ok(None));
+        assert_eq!(Rule::new(128, 0, 1, 1, 1, None), Err(InvalidData::DayMask));
+        assert_eq!(History::new(0, 1440, 1, 1, 0, 0), Err(InvalidData::Minute));
+        assert_eq!(remaining(&[], &[], 7, 0, 0), Err(InvalidData::DayOfWeek));
+    }
+}
+
 /// Android-compatible time-limit arithmetic, deliberately isolated from status/UI.
 ///
 /// This is a pure calculation over caller-supplied local-day coordinates. It does

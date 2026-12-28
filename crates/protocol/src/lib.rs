@@ -17,7 +17,8 @@ use timelimit_keyexchange::{
     authenticate_type3_request, respond_to_type3_request, EnrollmentSecrets, Type3KeyRequest,
 };
 use timelimit_store::{
-    CachedCategory, CachedDesktopApp, CachedPolicy, CachedRule, CachedUsage, DesktopPlatform, Store,
+    CachedCategory, CachedDesktopApp, CachedPolicy, CachedRule, CachedSessionDuration, CachedUsage,
+    DesktopPlatform, Store,
 };
 use url::{Host, Url};
 use zeroize::Zeroizing;
@@ -502,6 +503,8 @@ fn build_cached_policy(
                     start_minute: safe_number(rule.get("start"))?,
                     end_minute: safe_number(rule.get("end"))?,
                     per_day: bool_value(rule.get("perDay"))?,
+                    session_duration_ms: safe_number(rule.get("session"))?,
+                    session_pause_ms: safe_number(rule.get("pause"))?,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -521,10 +524,19 @@ fn build_cached_policy(
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        let session_durations = usage_group
+            .map(|item| array(item.get("sessionDurations")))
+            .transpose()?
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .map(parse_session_duration)
+            .collect::<Result<Vec<_>, Error>>()?;
         total_items = total_items
             .checked_add(assigned_apps.len())
             .and_then(|value| value.checked_add(rules.len()))
             .and_then(|value| value.checked_add(usage.len()))
+            .and_then(|value| value.checked_add(session_durations.len()))
             .ok_or(Error::InvalidResponse)?;
         if total_items > MAX_ITEMS {
             return Err(Error::InvalidResponse);
@@ -558,6 +570,7 @@ fn build_cached_policy(
             desktop_apps: vec![],
             rules,
             usage,
+            session_durations,
         });
     }
     Ok(CachedPolicy { categories })
@@ -1189,6 +1202,18 @@ fn valid_used_times(value: &Value) -> Result<bool, Error> {
     let times = array(item.get("times"))?;
     let sessions = array(item.get("sessionDurations"))?;
     let mut unsupported = item.len() != 4 || !sessions.is_empty();
+    let mut session_keys = HashSet::new();
+    for session in sessions {
+        let session = parse_session_duration(session)?;
+        if !session_keys.insert((
+            session.max_session_duration_ms,
+            session.session_pause_duration_ms,
+            session.start_minute,
+            session.end_minute,
+        )) {
+            return Err(Error::InvalidResponse);
+        }
+    }
     for time in times {
         let time = object(time)?;
         let day = safe_number(time.get("day"))?;
@@ -1207,6 +1232,35 @@ fn valid_used_times(value: &Value) -> Result<bool, Error> {
         }
     }
     Ok(unsupported)
+}
+
+fn parse_session_duration(value: &Value) -> Result<CachedSessionDuration, Error> {
+    let item = object(value)?;
+    if item.len() != 6
+        || item
+            .keys()
+            .any(|key| !matches!(key.as_str(), "md" | "spd" | "sm" | "em" | "l" | "d"))
+    {
+        return Err(Error::InvalidResponse);
+    }
+    let session = CachedSessionDuration {
+        max_session_duration_ms: safe_number(item.get("md"))?,
+        session_pause_duration_ms: safe_number(item.get("spd"))?,
+        start_minute: safe_number(item.get("sm"))?,
+        end_minute: safe_number(item.get("em"))?,
+        last_usage_ms: safe_number(item.get("l"))?,
+        last_session_duration_ms: safe_number(item.get("d"))?,
+    };
+    if session.max_session_duration_ms == 0
+        || session.max_session_duration_ms > i32::MAX as u64
+        || session.session_pause_duration_ms == 0
+        || session.session_pause_duration_ms > i32::MAX as u64
+        || session.start_minute > session.end_minute
+        || session.end_minute > 1439
+    {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(session)
 }
 
 /// Only a 400 response to the opt-in v2 descriptor triggers a legacy retry.
@@ -2776,6 +2830,7 @@ mod tests {
                 health: timelimit_store::PolicyHealth::Ready,
                 policy: CachedPolicy {
                     categories: vec![CachedCategory {
+                        session_durations: vec![],
                         category_id: "ABC123".into(),
                         title: "Study".into(),
                         base_version: "b".into(),
@@ -3434,10 +3489,22 @@ mod tests {
         session["usedTimes"][0]["sessionDurations"] = json!([{
             "md": 10, "spd": 10, "sm": 0, "em": 1439, "l": 0, "d": 0
         }]);
+        session["rules"][0]["rules"][0]["session"] = json!(100);
+        session["rules"][0]["rules"][0]["pause"] = json!(30);
+        let parsed = parse_policy_snapshot(&session).unwrap();
+        assert_eq!(parsed.health, PolicyHealth::UnsupportedPolicy);
+        let category = &parsed.policy.categories[0];
         assert_eq!(
-            parse_policy_snapshot(&session).unwrap().health,
-            PolicyHealth::UnsupportedPolicy
+            (
+                category.rules[0].session_duration_ms,
+                category.rules[0].session_pause_ms
+            ),
+            (100, 30)
         );
+        assert_eq!(category.session_durations[0].max_session_duration_ms, 10);
+        assert_eq!(category.session_durations[0].end_minute, 1439);
+        session["usedTimes"][0]["sessionDurations"][0]["em"] = json!(1440);
+        assert_eq!(parse_policy_snapshot(&session), Err(Error::InvalidResponse));
     }
 
     #[test]

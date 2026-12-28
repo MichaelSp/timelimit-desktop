@@ -566,6 +566,7 @@ mod tests {
 
     fn category() -> CachedCategory {
         CachedCategory {
+            session_durations: vec![],
             category_id: "CAT123".into(),
             title: "Test".into(),
             base_version: "ABCD".into(),
@@ -682,6 +683,8 @@ mod tests {
     fn malformed_rule_is_not_silently_discarded() {
         let mut policy = category();
         policy.rules.push(CachedRule {
+            session_duration_ms: 0,
+            session_pause_ms: 0,
             rule_id: "r".into(),
             expires_at_ms: None,
             extra_time: false,

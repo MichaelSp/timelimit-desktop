@@ -209,6 +209,9 @@ pub struct CachedCategory {
     pub desktop_apps: Vec<CachedDesktopApp>,
     pub rules: Vec<CachedRule>,
     pub usage: Vec<CachedUsage>,
+    /// Server session history; never local, unreconciled usage.
+    #[serde(default)]
+    pub session_durations: Vec<CachedSessionDuration>,
 }
 
 fn unscoped_extra_time_day() -> i64 {
@@ -247,6 +250,20 @@ pub struct CachedRule {
     pub start_minute: u64,
     pub end_minute: u64,
     pub per_day: bool,
+    #[serde(default)]
+    pub session_duration_ms: u64,
+    #[serde(default)]
+    pub session_pause_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedSessionDuration {
+    pub max_session_duration_ms: u64,
+    pub session_pause_duration_ms: u64,
+    pub start_minute: u64,
+    pub end_minute: u64,
+    pub last_usage_ms: u64,
+    pub last_session_duration_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +354,7 @@ fn validate_policy_snapshot(snapshot: &PolicySnapshot) -> Result<(), Error> {
             .and_then(|value| value.checked_add(category.blocked_minute_ranges.len()))
             .and_then(|value| value.checked_add(category.rules.len()))
             .and_then(|value| value.checked_add(category.usage.len()))
+            .and_then(|value| value.checked_add(category.session_durations.len()))
             .ok_or(Error::InvalidPayload)?;
         if category.extra_time_ms > i64::MAX as u64
             || !(-1..=i64::from(i32::MAX)).contains(&category.extra_time_day)
@@ -357,6 +375,8 @@ fn validate_policy_snapshot(snapshot: &PolicySnapshot) -> Result<(), Error> {
                         .is_none_or(|expiry| expiry > 0 && expiry <= 9_007_199_254_740_991)
                     && rule.day_mask <= 127
                     && rule.max_time_ms <= i64::MAX as u64
+                    && rule.session_duration_ms <= i32::MAX as u64
+                    && rule.session_pause_ms <= i32::MAX as u64
                     && rule.start_minute <= rule.end_minute
                     && rule.end_minute <= 1_439
             })
@@ -377,6 +397,22 @@ fn validate_policy_snapshot(snapshot: &PolicySnapshot) -> Result<(), Error> {
                     && usage.start_minute <= usage.end_minute
                     && usage.end_minute <= 1_439
             })
+            || !category.session_durations.iter().all(|session| {
+                session.max_session_duration_ms > 0
+                    && session.max_session_duration_ms <= i32::MAX as u64
+                    && session.session_pause_duration_ms > 0
+                    && session.session_pause_duration_ms <= i32::MAX as u64
+                    && session.start_minute <= session.end_minute
+                    && session.end_minute <= 1_439
+                    && session.last_usage_ms <= 9_007_199_254_740_991
+                    && session.last_session_duration_ms <= 9_007_199_254_740_991
+            })
+            || (snapshot.health != PolicyHealth::UnsupportedPolicy
+                && (!category.session_durations.is_empty()
+                    || category
+                        .rules
+                        .iter()
+                        .any(|rule| rule.session_duration_ms != 0 || rule.session_pause_ms != 0)))
         {
             return Err(Error::InvalidPayload);
         }
@@ -1901,6 +1937,48 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(rule.expires_at_ms, None);
+        assert_eq!((rule.session_duration_ms, rule.session_pause_ms), (0, 0));
+    }
+
+    #[test]
+    fn session_snapshot_roundtrip_is_unsupported_and_cannot_be_ready() {
+        let mut store = memory();
+        let mut snapshot = ready_snapshot(0);
+        snapshot.health = PolicyHealth::UnsupportedPolicy;
+        snapshot.policy.categories[0]
+            .session_durations
+            .push(CachedSessionDuration {
+                max_session_duration_ms: 100,
+                session_pause_duration_ms: 30,
+                start_minute: 0,
+                end_minute: 1439,
+                last_usage_ms: 500,
+                last_session_duration_ms: 90,
+            });
+        store.save_policy_snapshot(&snapshot).unwrap();
+        assert_eq!(store.policy_snapshot().unwrap(), Some(snapshot.clone()));
+        snapshot.health = PolicyHealth::Ready;
+        assert!(matches!(
+            store.save_policy_snapshot(&snapshot),
+            Err(Error::InvalidPayload)
+        ));
+        snapshot.health = PolicyHealth::UnsupportedPolicy;
+        snapshot.policy.categories[0].session_durations[0].end_minute = 1440;
+        assert!(matches!(
+            store.save_policy_snapshot(&snapshot),
+            Err(Error::InvalidPayload)
+        ));
+    }
+
+    #[test]
+    fn old_category_json_defaults_session_history() {
+        let mut value = serde_json::to_value(&ready_snapshot(0).policy).unwrap();
+        value["categories"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("session_durations");
+        let decoded: CachedPolicy = serde_json::from_value(value).unwrap();
+        assert!(decoded.categories[0].session_durations.is_empty());
     }
     const LIMITS: Limits = Limits {
         max_pending: 2,
@@ -1942,6 +2020,7 @@ mod tests {
             health: PolicyHealth::Ready,
             policy: CachedPolicy {
                 categories: vec![CachedCategory {
+                    session_durations: vec![],
                     category_id: "ABC123".into(),
                     title: "Study".into(),
                     base_version: "b".into(),
