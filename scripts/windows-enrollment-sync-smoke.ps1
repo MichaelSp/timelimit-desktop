@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param([ValidateRange(10,600)][int]$TimeoutSeconds = 120, [switch]$SelfTest, [switch]$LocalBlock,
-    [ValidatePattern('^tlsmoke[a-f0-9]{32}\.exe$')][string]$AppName, [switch]$AlreadyConfigured)
+    [ValidatePattern('^tlsmoke[a-f0-9]{32}\.exe$')][string]$AppName, [switch]$AlreadyConfigured,
+    [ValidateRange(0,600)][int]$ObserveSeconds = 0)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -47,6 +48,11 @@ static class SmokeWindow {
     }
     $child = Start-Process -FilePath $exe -PassThru
     Write-Host "Target started (PID $($child.Id)). Foreground it briefly for discovery."
+    if ($ObserveSeconds -gt 0) {
+        if ($child.WaitForExit($ObserveSeconds * 1000)) { throw "FAIL: app exited unexpectedly with code $($child.ExitCode)." }
+        Write-Host "PASS: app remained open for $ObserveSeconds seconds; check synced usage independently."
+        return
+    }
     if (-not $AlreadyConfigured) {
         Write-Host 'Enroll using the desktop UI and verify a successful sync. Assign this exact Windows app ID to a blocked category in the parent UI, then sync again.'
         $answer = Read-Host 'Type READY once enrollment, assignment, and sync are complete (anything else cancels)'
