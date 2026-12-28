@@ -5,13 +5,15 @@
 //! name supplied by the server (for example `notepad.exe`).
 
 use super::{NativeForegroundAppObservation, ServerState};
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
     path::Path,
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use timelimit_policy::{
     calendar_coordinates,
@@ -164,15 +166,12 @@ fn eligible_active_session() -> bool {
     now.wrapping_sub(input.dwTime) < IDLE_LIMIT.as_millis() as u32
 }
 
+#[cfg(test)]
 fn unix_ms() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|d| d.as_millis() as u64)
-}
-
-fn local_time_zone() -> Option<String> {
-    iana_time_zone::get_timezone().ok()
 }
 
 fn current_usage(
@@ -266,7 +265,15 @@ fn evaluate_category(
         coordinates.first_day_of_week_as_epoch_day,
         now_ms,
     )
-    .ok()??;
+    .ok()?;
+    let Some(remaining) = remaining else {
+        // Unlimited categories still accrue usage, just as on Android.
+        return Some((
+            u64::MAX,
+            u64::MAX,
+            u64::try_from(coordinates.day_of_epoch).ok()?,
+        ));
+    };
     let default_ms = remaining.default_ms();
     let including_extra_ms = remaining.including_extra_time_ms();
     Some((
@@ -456,9 +463,17 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
                     let Ok(Some(snapshot)) = store.policy_snapshot() else {
                         return;
                     };
-                    let Some(now_ms) = unix_ms() else {
+                    let Some(clock) = connection.trusted_clock() else {
                         return;
                     };
+                    let Ok((now_ms, latest_ms)) = clock.unix_ms_bounds(crate::monotonic::unix_ms())
+                    else {
+                        return;
+                    };
+                    // A rule boundary must not be evaluated on an uncertain minute.
+                    if now_ms / 60_000 != latest_ms / 60_000 {
+                        return;
+                    }
                     if snapshot.enrollment_binding != binding
                         || snapshot.health != timelimit_store::PolicyHealth::Ready
                         || now_ms / 1000 < snapshot.received_at_unix_seconds
@@ -469,9 +484,6 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
                     {
                         return;
                     }
-                    let Some(time_zone) = local_time_zone() else {
-                        return;
-                    };
                     let Ok(effects) = store.local_usage_effects(&binding) else {
                         return;
                     };
@@ -495,7 +507,7 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
                         return;
                     }
                     let Some((remaining, normal_remaining, day)) =
-                        evaluate_category(category, now_ms, &time_zone, &effects)
+                        evaluate_category(category, now_ms, clock.time_zone(), &effects)
                     else {
                         return;
                     };
@@ -704,6 +716,17 @@ mod tests {
         policy.temp_blocked = true;
         policy.temp_block_time_ms = now;
         assert_eq!(evaluate_category(&policy, now, "UTC", &[]).unwrap().0, 0);
-        assert!(evaluate_category(&policy, now + 1, "UTC", &[]).is_none());
+        assert_eq!(
+            evaluate_category(&policy, now + 1, "UTC", &[]).unwrap().0,
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn unlimited_categories_still_allow_usage_accounting() {
+        let policy = category();
+        let (remaining, normal, _) =
+            evaluate_category(&policy, 1_767_225_600_000, "UTC", &[]).unwrap();
+        assert_eq!((remaining, normal), (u64::MAX, u64::MAX));
     }
 }

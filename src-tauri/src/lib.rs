@@ -878,6 +878,13 @@ mod tests {
             "pull={} error={:?} capability={:?}",
             outcome.pull_succeeded, outcome.pull_error, outcome.capability_error
         );
+        let clock = server
+            .connection
+            .lock()
+            .unwrap()
+            .trusted_clock()
+            .cloned()
+            .expect("missing server time");
         let guard = server.store.lock().unwrap();
         let store = guard.as_ref().unwrap();
         let snapshot = store.policy_snapshot().unwrap().expect("missing policy");
@@ -892,6 +899,18 @@ mod tests {
         assert!(outcome.pull_succeeded && outcome.capability_error.is_none());
         assert_eq!(snapshot.health, timelimit_store::PolicyHealth::Ready);
         assert!(assignments > 0, "no Windows assignments");
+        let dashboard = windows_policy_activation::category_dashboard(
+            &snapshot,
+            &binding,
+            &clock,
+            monotonic::unix_ms(),
+        )
+        .expect("dashboard unavailable");
+        let dashboard = serde_json::to_value(dashboard).unwrap();
+        assert_eq!(
+            dashboard["categories"].as_array().unwrap().len(),
+            categories.len()
+        );
     }
     use std::panic::{catch_unwind, AssertUnwindSafe};
 

@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([ValidateRange(10,600)][int]$TimeoutSeconds = 120, [switch]$SelfTest, [switch]$LocalBlock)
+param([ValidateRange(10,600)][int]$TimeoutSeconds = 120, [switch]$SelfTest, [switch]$LocalBlock,
+    [ValidatePattern('^tlsmoke[a-f0-9]{32}\.exe$')][string]$AppName, [switch]$AlreadyConfigured)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -15,7 +16,7 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw 'The .NET Framework 4 compiler is required.' }
 $root = Join-Path ([System.IO.Path]::GetTempPath()) ('timelimit-smoke-' + [guid]::NewGuid().ToString('N'))
 [void][System.IO.Directory]::CreateDirectory($root)
-$name = 'tlsmoke' + [guid]::NewGuid().ToString('N') + '.exe'
+$name = if ($AppName) { $AppName } else { 'tlsmoke' + [guid]::NewGuid().ToString('N') + '.exe' }
 $exe = Join-Path $root $name
 $source = Join-Path $root 'window.cs'
 $child = $null
@@ -46,10 +47,11 @@ static class SmokeWindow {
     }
     $child = Start-Process -FilePath $exe -PassThru
     Write-Host "Target started (PID $($child.Id)). Foreground it briefly for discovery."
-    Write-Host 'Enroll using the desktop UI and verify a successful sync. Assign this exact Windows app ID to a blocked category in the parent UI, then sync again.'
-    Write-Host 'Use only an isolated test enrollment and parent-managed test policy.'
-    $answer = Read-Host 'Type READY once enrollment, assignment, and sync are complete (anything else cancels)'
-    if ($answer -cne 'READY') { Write-Host 'Cancelled.'; return }
+    if (-not $AlreadyConfigured) {
+        Write-Host 'Enroll using the desktop UI and verify a successful sync. Assign this exact Windows app ID to a blocked category in the parent UI, then sync again.'
+        $answer = Read-Host 'Type READY once enrollment, assignment, and sync are complete (anything else cancels)'
+        if ($answer -cne 'READY') { Write-Host 'Cancelled.'; return }
+    }
     Write-Host "Bring the target window to the foreground; waiting up to $TimeoutSeconds seconds."
     if (-not $child.WaitForExit($TimeoutSeconds * 1000)) { throw 'FAIL: timed out waiting for enforcement.' }
     if ($child.ExitCode -ne 1) { throw "FAIL: unexpected exit code $($child.ExitCode)." }

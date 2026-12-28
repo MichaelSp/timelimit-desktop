@@ -188,6 +188,9 @@ pub struct HttpResponse {
 /// Injectable for contract tests. Implementations must bound I/O time and bytes.
 pub trait Transport {
     fn post(&self, url: Url, body: Value) -> Result<HttpResponse, Error>;
+    fn get(&self, _url: Url) -> Result<HttpResponse, Error> {
+        Err(Error::Transport)
+    }
 }
 
 pub struct HttpTransport(reqwest::blocking::Client);
@@ -213,6 +216,26 @@ impl Transport for HttpTransport {
             .json(&body)
             .send()
             .map_err(|_| Error::NetworkFailure)?;
+        let status = response.status().as_u16();
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(Error::ResponseTooLarge);
+        }
+        let mut body = Vec::new();
+        response
+            .take(MAX_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| Error::NetworkFailure)?;
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err(Error::ResponseTooLarge);
+        }
+        Ok(HttpResponse { status, body })
+    }
+
+    fn get(&self, url: Url) -> Result<HttpResponse, Error> {
+        let response = self.0.get(url).send().map_err(|_| Error::NetworkFailure)?;
         let status = response.status().as_u16();
         if response
             .content_length()
@@ -1723,7 +1746,14 @@ impl<S: EnrollmentStorage> Connection<S> {
             )
         };
         let request_started_ms = monotonic_ms.as_mut().map(|clock| clock());
+        #[cfg(not(target_os = "windows"))]
         let v2_result = request_status(Some(2));
+        #[cfg(target_os = "windows")]
+        let v2_result = request_status(if monotonic_ms.is_some() {
+            None
+        } else {
+            Some(2)
+        });
         let received_ms = monotonic_ms.as_mut().map(|clock| clock());
         let result: Result<Value, Error> = match v2_result {
             Ok(data) => Ok(data),
@@ -1747,7 +1777,28 @@ impl<S: EnrollmentStorage> Connection<S> {
                     self.last_error = Some(Error::InvalidResponse);
                     return Err(Error::InvalidResponse);
                 }
-                let mut snapshot = match parse_policy_snapshot(&data) {
+                #[cfg(target_os = "windows")]
+                let standard_timezone =
+                    if monotonic_ms.is_some() && data.get("desktopPolicy").is_none() {
+                        match parse_android_windows_policy(&data, &enrollment.own_device_id) {
+                            Ok(result) => Some(result),
+                            Err(error) => {
+                                self.trusted_clock = None;
+                                self.last_error = Some(error);
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                #[cfg(target_os = "windows")]
+                let parsed = match standard_timezone.as_ref() {
+                    Some((snapshot, _)) => Ok(snapshot.clone()),
+                    None => parse_policy_snapshot(&data),
+                };
+                #[cfg(not(target_os = "windows"))]
+                let parsed = parse_policy_snapshot(&data);
+                let mut snapshot = match parsed {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
                         if data
@@ -1762,7 +1813,43 @@ impl<S: EnrollmentStorage> Connection<S> {
                     }
                 };
                 #[cfg(target_os = "windows")]
-                apply_windows_snapshot(&mut snapshot, &data, &enrollment.own_device_id)?;
+                if let Some((_, timezone)) = standard_timezone {
+                    if let (Some(timezone), Some(clock)) = (timezone, monotonic_ms.as_mut()) {
+                        let start = clock();
+                        let response = transport.get(
+                            enrollment
+                                .server
+                                .join("time")
+                                .map_err(|_| Error::InvalidUrl)?,
+                        );
+                        let received = clock();
+                        let sample = response
+                            .ok()
+                            .filter(|r| {
+                                (200..300).contains(&r.status) && r.body.len() <= MAX_RESPONSE_BYTES
+                            })
+                            .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
+                            .and_then(|v| v.get("ms").and_then(Value::as_u64))
+                            .map(|ms| clock::ClockSample {
+                                time_zone: timezone,
+                                server_time_ms: ms,
+                            });
+                        self.trusted_clock = sample.and_then(|sample| {
+                            clock::TrustedClock::verify(
+                                sample,
+                                start,
+                                received,
+                                clock(),
+                                self.trusted_clock.as_ref(),
+                            )
+                            .ok()
+                        });
+                    } else {
+                        self.trusted_clock = None;
+                    }
+                } else {
+                    apply_windows_snapshot(&mut snapshot, &data, &enrollment.own_device_id)?;
+                }
                 snapshot.reconcile_through = reconcile_through;
                 snapshot.captured_usage_frontier = captured_usage_frontier;
                 if let (Some(clock), Some(start), Some(received)) =
@@ -2375,6 +2462,96 @@ fn parse_device_signing_keys(
 }
 
 #[cfg(any(test, target_os = "windows"))]
+fn parse_android_windows_policy(
+    data: &Value,
+    device_id: &str,
+) -> Result<(PolicySnapshot, Option<String>), Error> {
+    let full_version = safe_number(data.get("fullVersion"))?;
+    let api_level = safe_number(data.get("apiLevel"))?;
+    let unsupported = || PolicySnapshot {
+        full_version,
+        api_level,
+        health: PolicyHealth::UnsupportedPolicy,
+        desktop_sync_v1: has_supported_desktop_sync(data.get("desktopSync")),
+        policy: CachedPolicy { categories: vec![] },
+        clock_sample: None,
+        reconcile_through: None,
+        captured_usage_frontier: None,
+    };
+    let devices = array(data.pointer("/devices/data"))?;
+    let mut matching = devices.iter().filter(|d| d["deviceId"] == device_id);
+    let Some(device) = matching.next() else {
+        return Ok((unsupported(), None));
+    };
+    if matching.next().is_some() {
+        return Err(Error::InvalidResponse);
+    }
+    let child_id = match family_scoped_id(device.get("currentUserId")) {
+        Ok(id) => id,
+        Err(_) => return Ok((unsupported(), None)),
+    };
+    let users = array(data.pointer("/users/data"))?;
+    let mut matching = users.iter().filter(|u| u["id"] == child_id);
+    let Some(child) = matching.next() else {
+        return Ok((unsupported(), None));
+    };
+    if matching.next().is_some() {
+        return Err(Error::InvalidResponse);
+    }
+    let timezone = text(child.get("timeZone"))?;
+    if child["type"] != "child"
+        || child["disableLimitsUntil"] != 0
+        || child["flags"] != 0
+        || child["categoryForNotAssignedApps"] != ""
+        || child["blockedTimes"] != ""
+        || (child["relaxPrimaryDevice"] != true && child["currentDevice"] != device_id)
+        || !clock::valid_time_zone(timezone)
+    {
+        return Ok((unsupported(), None));
+    }
+    let bases: Vec<Value> = match data.get("categoryBase") {
+        Some(value) => array(Some(value))?
+            .iter()
+            .filter(|c| c["childId"] == child_id)
+            .cloned()
+            .collect(),
+        None => vec![],
+    };
+    let ids = category_ids(&bases)?;
+    if ids.len() != bases.len() {
+        return Err(Error::InvalidResponse);
+    }
+    let groups = |key| -> Result<Vec<Value>, Error> {
+        match data.get(key) {
+            Some(value) => Ok(array(Some(value))?
+                .iter()
+                .filter(|g| g["categoryId"].as_str().is_some_and(|id| ids.contains(id)))
+                .cloned()
+                .collect()),
+            None if ids.is_empty() => Ok(vec![]),
+            None => Err(Error::InvalidResponse),
+        }
+    };
+    let descriptor = json!({
+        "version":1, "deviceId":device_id, "childId":child_id,
+        "categoryBase":bases, "assignments":[], "rules":groups("rules")?, "usedTimes":groups("usedTimes")?
+    });
+    let mut snapshot = parse_desktop_policy(&descriptor, full_version, api_level)?;
+    snapshot.desktop_sync_v1 = has_supported_desktop_sync(data.get("desktopSync"));
+    if snapshot.health == PolicyHealth::UnsupportedPolicy {
+        return Ok((snapshot, None));
+    }
+    if !snapshot.policy.categories.is_empty() {
+        if data.get("categoryApp").is_none() {
+            return Err(Error::InvalidResponse);
+        }
+        merge_windows_assignments(&mut snapshot.policy, data, device_id)?;
+        snapshot.health = PolicyHealth::Ready;
+    }
+    Ok((snapshot, Some(timezone.to_owned())))
+}
+
+#[cfg(any(test, target_os = "windows"))]
 fn apply_windows_snapshot(
     snapshot: &mut PolicySnapshot,
     data: &Value,
@@ -2705,6 +2882,120 @@ mod tests {
             parse_policy_snapshot(&empty).unwrap().health,
             PolicyHealth::Inactive
         );
+    }
+
+    #[test]
+    fn android_windows_projection_scopes_child_and_requires_complete_groups() {
+        let typed = desktop_snapshot();
+        let mut data = json!({
+            "fullVersion":1, "apiLevel":9,
+            "devices":{"data":[{"deviceId":"DEV123","currentUserId":"CHD123"}]},
+            "users":{"data":[{"id":"CHD123","type":"child","timeZone":"Europe/Berlin",
+                "disableLimitsUntil":0,"flags":0,"categoryForNotAssignedApps":"",
+                "blockedTimes":"","relaxPrimaryDevice":true,"currentDevice":""}]},
+            "categoryBase":typed["desktopPolicy"]["categoryBase"],
+            "rules":typed["desktopPolicy"]["rules"], "usedTimes":typed["desktopPolicy"]["usedTimes"],
+            "categoryApp":[{"categoryId":"CAT123","version":"v1","apps":["windows.app.x6e6f74657061642e657865"]}]
+        });
+        let mut other = data["categoryBase"][0].clone();
+        other["childId"] = json!("CHD999");
+        other["categoryId"] = json!("CAT999");
+        data["categoryBase"].as_array_mut().unwrap().push(other);
+        let (snapshot, timezone) = parse_android_windows_policy(&data, "DEV123").unwrap();
+        assert_eq!(timezone.as_deref(), Some("Europe/Berlin"));
+        assert_eq!(snapshot.health, PolicyHealth::Ready);
+        assert_eq!(snapshot.policy.categories.len(), 1);
+        assert_eq!(
+            snapshot.policy.categories[0].desktop_apps[0].bundle_id,
+            "notepad.exe"
+        );
+        data["rules"] = json!([]);
+        assert_ne!(
+            parse_android_windows_policy(&data, "DEV123")
+                .unwrap()
+                .0
+                .health,
+            PolicyHealth::Ready
+        );
+        data["users"]["data"][0]["type"] = json!("parent");
+        assert_eq!(
+            parse_android_windows_policy(&data, "DEV123")
+                .unwrap()
+                .0
+                .health,
+            PolicyHealth::UnsupportedPolicy
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_standard_pull_uses_android_time_without_desktop_policy() {
+        struct AndroidServer {
+            time_ok: bool,
+        }
+        impl Transport for AndroidServer {
+            fn post(&self, _: Url, body: Value) -> Result<HttpResponse, Error> {
+                if body.get("deviceAuthToken").is_none() {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({
+                            "deviceAuthToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "ownDeviceId":"DEV123", "data":{"fullVersion":0,"apiLevel":9}
+                        }))
+                        .unwrap(),
+                    });
+                }
+                assert!(body["status"].get("desktopPolicy").is_none());
+                let fixture = desktop_snapshot();
+                let response = json!({
+                    "fullVersion":1, "apiLevel":9,
+                    "devices":{"version":1,"data":[{"deviceId":"DEV123","currentUserId":"CHD123"}]},
+                    "users":{"data":[{"id":"CHD123","type":"child","timeZone":"Europe/Berlin",
+                        "disableLimitsUntil":0,"flags":0,"categoryForNotAssignedApps":"",
+                        "blockedTimes":"","relaxPrimaryDevice":true,"currentDevice":""}]},
+                    "categoryBase":fixture["desktopPolicy"]["categoryBase"],
+                    "rules":fixture["desktopPolicy"]["rules"], "usedTimes":fixture["desktopPolicy"]["usedTimes"],
+                    "categoryApp":[{"categoryId":"CAT123","version":"v1","apps":["windows.app.x6e6f74657061642e657865"]}]
+                });
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&response).unwrap(),
+                })
+            }
+            fn get(&self, url: Url) -> Result<HttpResponse, Error> {
+                assert_eq!(url.path(), "/time");
+                if !self.time_ok {
+                    return Err(Error::NetworkFailure);
+                }
+                Ok(HttpResponse {
+                    status: 200,
+                    body: br#"{"ms":1800000000000}"#.to_vec(),
+                })
+            }
+        }
+        let transport = AndroidServer { time_ok: true };
+        let mut connection = Connection::new(TestStorage);
+        connection
+            .register(&transport, "http://localhost:8080", "code", "name", "model")
+            .unwrap();
+        let mut times = [100, 150, 200, 250, 250].into_iter();
+        let snapshot = connection
+            .sync_with_monotonic_clock(&transport, || times.next().unwrap())
+            .unwrap();
+        assert_eq!(snapshot.health, PolicyHealth::Ready);
+        assert_eq!(
+            snapshot.policy.categories[0].desktop_apps[0].bundle_id,
+            "notepad.exe"
+        );
+        assert_eq!(
+            connection.trusted_clock().unwrap().time_zone(),
+            "Europe/Berlin"
+        );
+        let mut times = [300, 350, 400, 450].into_iter();
+        connection
+            .sync_with_monotonic_clock(&AndroidServer { time_ok: false }, || times.next().unwrap())
+            .unwrap();
+        assert!(connection.trusted_clock().is_none());
     }
 
     #[test]

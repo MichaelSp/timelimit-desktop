@@ -36,7 +36,6 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
 plist = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-iana-time-zone = "0.1"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
