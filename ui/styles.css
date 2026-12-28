@@ -5,6 +5,10 @@ h1 { margin: .4rem 0 1rem; font-size: 2rem; }
 p, footer { line-height: 1.5; }
 .eyebrow { font-size: .85rem; color: #455568; }
 .notice { padding: 1rem; background: #fff0cc; border-left: 4px solid #956900; border-radius: .25rem; }
+.status { padding: .8rem; border-radius: .25rem; background: #e7edf3; }
+.status[data-kind="success"] { background: #e2f4e8; color: #15552d; }
+.status[data-kind="error"] { background: #ffebeb; color: #842020; }
+[hidden] { display: none !important; }
 dl { display: grid; grid-template-columns: minmax(8rem, 1fr) 2fr; gap: .9rem 1rem; padding: 1rem; background: white; border-radius: .5rem; }
 dt { font-weight: 600; }
 dd { margin: 0; overflow-wrap: anywhere; }

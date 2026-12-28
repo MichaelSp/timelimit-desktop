@@ -8,6 +8,11 @@ mod process_instance;
 #[cfg(target_os = "macos")]
 mod session_eligibility;
 #[cfg(target_os = "windows")]
+mod windows_runtime;
+// Exercise the compatibility encoder without publishing plaintext inventory.
+#[cfg(all(test, target_os = "windows"))]
+mod windows_inventory;
+#[cfg(target_os = "windows")]
 #[path = "background/policy_activation.rs"]
 mod windows_policy_activation;
 #[cfg(target_os = "macos")]
@@ -61,6 +66,8 @@ struct ServerState {
 #[cfg(target_os = "macos")]
 const OBSERVER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(not(target_os = "macos"))]
+const BACKGROUND_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,7 +205,16 @@ impl ForegroundObserverState {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn start_foreground_observer(_observer: &ForegroundObserverState) {}
+fn start_foreground_observer(_observer: &ForegroundObserverState, _server: &ServerState) {
+    #[cfg(target_os = "windows")]
+    windows_runtime::start(
+        Arc::clone(&_observer.current),
+        ServerState {
+            connection: Arc::clone(&_server.connection),
+            store: Arc::clone(&_server.store),
+        },
+    );
+}
 
 #[tauri::command]
 #[cfg(not(target_os = "macos"))]
@@ -317,6 +333,7 @@ fn register(
 struct PolicyRefreshOutcome {
     status: ConnectionStatus,
     pull_succeeded: bool,
+    pull_error: Option<timelimit_protocol::Error>,
     transient_network_failure: bool,
     capability_error: Option<timelimit_protocol::Error>,
 }
@@ -370,6 +387,7 @@ fn register_with_policy_refresh(
     Ok(PolicyRefreshOutcome {
         status: connection.status(),
         pull_succeeded,
+        pull_error: None,
         transient_network_failure: false,
         capability_error: None,
     })
@@ -391,7 +409,16 @@ async fn sync_server_status(
 
 #[cfg(not(target_os = "macos"))]
 fn sync(server: &ServerState) -> Result<ConnectionStatus, &'static str> {
-    sync_with_policy_refresh(server).map(|outcome| outcome.status)
+    let outcome = sync_with_policy_refresh(server)?;
+    if !outcome.pull_succeeded {
+        return Err(outcome
+            .pull_error
+            .map_or("Server synchronization failed.", |error| error.message()));
+    }
+    if outcome.capability_error.is_some() {
+        return Err("Policy was synchronized, but desktop capability registration failed.");
+    }
+    Ok(outcome.status)
 }
 
 fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome, &'static str> {
@@ -410,6 +437,7 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
     let pull_succeeded = policy_pull_usable(sync_result.is_ok(), trusted_clock_available);
     let transient_network_failure =
         matches!(sync_result, Err(timelimit_protocol::Error::NetworkFailure));
+    let pull_error = sync_result.as_ref().err().copied();
     match sync_result {
         Ok(snapshot) => persist_policy_snapshot(
             &store,
@@ -427,6 +455,7 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
     Ok(PolicyRefreshOutcome {
         status: connection.status(),
         pull_succeeded,
+        pull_error,
         transient_network_failure,
         capability_error,
     })
@@ -683,51 +712,44 @@ fn initialize_server_state_at(
 }
 
 #[cfg(not(target_os = "macos"))]
+fn background_sync_once(server: &ServerState) -> Duration {
+    // Recheck protected storage even when startup restoration failed.
+    match server.connection.try_lock() {
+        Ok(mut connection) => {
+            connection.reload_enrollment();
+            let status = connection.status();
+            if !status.registered {
+                return if status.credential_storage
+                    == timelimit_protocol::CredentialStorageStatus::Ready
+                {
+                    BACKGROUND_SYNC_INTERVAL
+                } else {
+                    BACKGROUND_RETRY_INTERVAL
+                };
+            }
+        }
+        Err(_) => return BACKGROUND_RETRY_INTERVAL,
+    }
+    match sync_with_policy_refresh(server) {
+        Ok(outcome) if outcome.pull_succeeded && outcome.capability_error.is_none() => {
+            BACKGROUND_SYNC_INTERVAL
+        }
+        _ => BACKGROUND_RETRY_INTERVAL,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn start_background_sync(server: &ServerState) {
-    let connection = Arc::clone(&server.connection);
-    let store = Arc::clone(&server.store);
+    let server = ServerState {
+        connection: Arc::clone(&server.connection),
+        store: Arc::clone(&server.store),
+    };
     let _ = thread::Builder::new()
         .name("server-sync".to_owned())
         .spawn(move || loop {
-            if let (Ok(mut connection), Ok(transport)) =
-                (connection.try_lock(), HttpTransport::new())
-            {
-                if connection.status().registered {
-                    if let Some(binding) = connection.policy_enrollment_binding().map(str::to_owned)
-                    {
-                        let sync_result =
-                            sync_with_durable_requests(&mut connection, &transport, &store);
-                        match sync_result {
-                            Ok(snapshot) => {
-                                if let Ok(received_at) =
-                                    policy_received_at_unix_seconds(&connection)
-                                {
-                                    let _ = persist_policy_snapshot(
-                                        &store,
-                                        &binding,
-                                        snapshot,
-                                        received_at,
-                                    );
-                                } else {
-                                    let _ = invalidate_policy_snapshot(&store, &binding);
-                                }
-                            }
-                            Err(
-                                timelimit_protocol::Error::InvalidResponse
-                                | timelimit_protocol::Error::ResponseTooLarge,
-                            ) => {
-                                let _ = invalidate_policy_snapshot(&store, &binding);
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    let _ = register_desktop_capability(&mut connection, &transport, &store);
-                }
-            }
-            thread::sleep(BACKGROUND_SYNC_INTERVAL);
+            thread::sleep(background_sync_once(&server));
         });
 }
-
 // Small monochrome T; no file access or external icon assets needed.
 fn tray_icon() -> Image<'static> {
     let mut rgba = vec![0; 16 * 16 * 4];
@@ -757,12 +779,13 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             {
                 let observer = ForegroundObserverState::new();
-                start_foreground_observer(&observer);
                 app.manage(observer);
                 let store = initialize_local_store(app);
                 let policy_store = Arc::clone(&store.store);
                 app.manage(store);
                 let server = initialize_server_state(app, policy_store);
+                let observer = app.state::<ForegroundObserverState>();
+                start_foreground_observer(&observer, &server);
                 start_background_sync(&server);
                 app.manage(server);
             }
@@ -812,6 +835,22 @@ mod tests {
         Store::new(Connection::open_in_memory().unwrap(), STORE_LIMITS).unwrap()
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn background_retries_unavailable_enrollment_and_busy_connection() {
+        let server = ServerState {
+            connection: Arc::new(Mutex::new(ServerConnection::new(Box::new(
+                UnavailableEnrollmentStorage,
+            )
+                as Box<dyn EnrollmentStorage>))),
+            store: Arc::new(Mutex::new(Some(memory_store()))),
+        };
+        assert_eq!(background_sync_once(&server), BACKGROUND_RETRY_INTERVAL);
+        let guard = server.connection.lock().unwrap();
+        assert_eq!(background_sync_once(&server), BACKGROUND_RETRY_INTERVAL);
+        drop(guard);
+        assert_eq!(background_sync_once(&server), BACKGROUND_RETRY_INTERVAL);
+    }
     #[test]
     fn policy_pull_requires_trusted_clock_for_activation() {
         assert!(policy_pull_usable(true, true));

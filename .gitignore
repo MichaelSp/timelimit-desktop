@@ -1,5 +1,4 @@
 ui/dist
 ui/node_modules
-/target/
-/src-tauri/target/
+target/
 /src-tauri/gen/

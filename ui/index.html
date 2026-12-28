@@ -10,11 +10,16 @@
   <body>
     <main>
       <h1>TimeLimit Desktop</h1>
-      <p id="connection-message" role="status"></p>
-      <button id="connection-retry" type="button" hidden>Try again</button>
-      <form id="setup" hidden>
+      <p id="connection-message" class="status" role="status" aria-live="polite">Checking connection…</p>
+      <section id="connected" hidden>
+        <h2>Device registered</h2>
+        <p id="connection-details"></p>
+        <button id="sync" type="button">Sync status</button>
+      </section>
+      <form id="setup">
         <fieldset id="setup-fields">
           <legend>Connect device</legend>
+          <p>TimeLimit observes foreground apps and reports usage. Blocking can close apps and cause unsaved work to be lost.</p>
           <label for="server-url">Server base URL (HTTPS)</label>
           <input id="server-url" name="serverUrl" type="url" placeholder="https://server.example" maxlength="2048" required>
           <label for="device-name">Device name</label>
@@ -23,7 +28,6 @@
           <input id="register-token" name="registerToken" type="password" autocomplete="off" maxlength="256" required>
           <button type="submit">Connect</button>
         </fieldset>
-        <p id="setup-error" role="alert"></p>
       </form>
       <section id="dashboard" aria-labelledby="dashboard-title" hidden>
         <div class="dashboard-heading">
