@@ -367,6 +367,7 @@ fn register_with_policy_refresh(
     let trusted_clock_available = connection.trusted_clock().is_some();
     let pull_succeeded = policy_pull_usable(sync_result.is_ok(), trusted_clock_available);
     match sync_result {
+        Ok(_) if !trusted_clock_available => invalidate_policy_snapshot(store, &binding)?,
         Ok(snapshot) => persist_policy_snapshot(
             &store,
             &binding,
@@ -410,9 +411,10 @@ async fn sync_server_status(
 fn sync(server: &ServerState) -> Result<ConnectionStatus, &'static str> {
     let outcome = sync_with_policy_refresh(server)?;
     if !outcome.pull_succeeded {
-        return Err(outcome
-            .pull_error
-            .map_or("Server synchronization failed.", |error| error.message()));
+        return Err(outcome.pull_error.map_or(
+            "Server returned no usable timed policy. Check the child assignment in the parent app.",
+            |error| error.message(),
+        ));
     }
     if outcome.capability_error.is_some() {
         return Err("Policy was synchronized, but desktop capability registration failed.");
@@ -438,6 +440,7 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
         matches!(sync_result, Err(timelimit_protocol::Error::NetworkFailure));
     let pull_error = sync_result.as_ref().err().copied();
     match sync_result {
+        Ok(_) if !trusted_clock_available => invalidate_policy_snapshot(store, &binding)?,
         Ok(snapshot) => persist_policy_snapshot(
             &store,
             &binding,
@@ -855,6 +858,42 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "uses the enrolled Windows account and performs a real sync; close the desktop client first"]
+    fn windows_live_enrollment_sync() {
+        let path = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap())
+            .join("io.timelimit.desktop.observe");
+        assert!(path.join("enrollment.sqlite3").is_file());
+        let local = initialize_local_store_at(Some(&path));
+        let server = initialize_server_state_at(Some(&path), local.store);
+        let binding = {
+            let mut conn = server.connection.lock().unwrap();
+            conn.reload_enrollment();
+            assert!(conn.status().registered, "enrollment not restored");
+            conn.policy_enrollment_binding().unwrap().to_owned()
+        };
+        let outcome = sync_with_policy_refresh(&server).unwrap();
+        eprintln!(
+            "pull={} error={:?} capability={:?}",
+            outcome.pull_succeeded, outcome.pull_error, outcome.capability_error
+        );
+        let guard = server.store.lock().unwrap();
+        let store = guard.as_ref().unwrap();
+        let snapshot = store.policy_snapshot().unwrap().expect("missing policy");
+        assert!(snapshot.enrollment_binding == binding);
+        let categories = &snapshot.policy.categories;
+        let assignments = categories
+            .iter()
+            .flat_map(|c| &c.desktop_apps)
+            .filter(|a| a.platform == timelimit_store::DesktopPlatform::Windows)
+            .count();
+        eprintln!("health={:?} categories={} rules={} windows_assignments={} inventory_queued={} outstanding={}",snapshot.health,categories.len(),categories.iter().map(|c|c.rules.len()).sum::<usize>(),assignments,store.has_encrypted_inventory(&binding).unwrap(),store.pending_desktop_actions(&binding).unwrap().len());
+        assert!(outcome.pull_succeeded && outcome.capability_error.is_none());
+        assert_eq!(snapshot.health, timelimit_store::PolicyHealth::Ready);
+        assert!(assignments > 0, "no Windows assignments");
+    }
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     fn memory_store() -> Store {

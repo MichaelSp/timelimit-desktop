@@ -1761,6 +1761,14 @@ impl<S: EnrollmentStorage> Connection<S> {
                         return Err(error);
                     }
                 };
+                #[cfg(target_os = "windows")]
+                if snapshot.health == PolicyHealth::Ready && snapshot.clock_sample.is_some() {
+                    merge_windows_assignments(
+                        &mut snapshot.policy,
+                        &data,
+                        &enrollment.own_device_id,
+                    )?;
+                }
                 snapshot.reconcile_through = reconcile_through;
                 snapshot.captured_usage_frontier = captured_usage_frontier;
                 if let (Some(clock), Some(start), Some(received)) =
@@ -2372,6 +2380,42 @@ fn parse_device_signing_keys(
     }
 }
 
+#[cfg(any(test, target_os = "windows"))]
+fn merge_windows_assignments(
+    policy: &mut CachedPolicy,
+    data: &Value,
+    device: &str,
+) -> Result<(), Error> {
+    // The full response spans the family, but the verified desktop policy
+    // contains only the assigned child's categories. Prefer native mappings.
+    if policy
+        .categories
+        .iter()
+        .flat_map(|c| &c.desktop_apps)
+        .any(|app| app.platform == DesktopPlatform::Windows)
+    {
+        return Ok(());
+    }
+    let Some(rows) = data.get("categoryApp") else {
+        return Ok(());
+    };
+    let rows = array(Some(rows))?;
+    if rows.len() > MAX_ITEMS {
+        return Err(Error::InvalidResponse);
+    }
+    let selected = rows
+        .iter()
+        .filter(|row| {
+            policy
+                .categories
+                .iter()
+                .any(|c| row["categoryId"] == c.category_id)
+        })
+        .cloned()
+        .collect();
+    apply_windows_category_apps(policy, &Value::Array(selected), device)
+}
+
 fn parse_type3_requests(value: Option<&Value>) -> Result<Vec<PendingType3>, Error> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -2643,6 +2687,23 @@ mod tests {
             parse_policy_snapshot(&empty).unwrap().health,
             PolicyHealth::Inactive
         );
+    }
+
+    #[test]
+    fn windows_sync_filters_other_children_and_preserves_native_assignments() {
+        let mut policy = parse_policy_snapshot(&desktop_snapshot()).unwrap().policy;
+        let data = json!({"categoryApp":[
+            {"categoryId":"CAT123","version":"v1","apps":["windows.app.x6e6f74657061642e657865"]},
+            {"categoryId":"CAT456","version":"v1","apps":["windows.app.x6261642e657865"]}
+        ]});
+        merge_windows_assignments(&mut policy, &data, "DEV123").unwrap();
+        assert!(policy.categories[0]
+            .desktop_apps
+            .iter()
+            .any(|a| a.bundle_id == "notepad.exe"));
+        let before = policy.clone();
+        merge_windows_assignments(&mut policy, &json!({"categoryApp":[]}), "DEV123").unwrap();
+        assert_eq!(policy, before);
     }
 
     #[test]

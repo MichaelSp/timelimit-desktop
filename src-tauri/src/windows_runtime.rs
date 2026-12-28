@@ -574,6 +574,46 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opens only the disposable window built by the Windows smoke harness"]
+    fn windows_disposable_block() {
+        let exe = std::path::PathBuf::from(std::env::var_os("TIMELIMIT_SMOKE_EXE").unwrap());
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("tlsmoke") && name.ends_with(".exe"));
+        let mut child = std::process::Command::new(&exe).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut seen = false;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(seen);
+                assert_eq!(status.code(), Some(1));
+                return;
+            }
+            if let Some(app) =
+                capture_foreground().filter(|p| p.pid == child.id() && p.app_id == name)
+            {
+                seen = true;
+                let mut rule = category();
+                rule.temp_blocked = true;
+                if evaluate_category(&rule, unix_ms().unwrap(), "UTC", &[])
+                    .unwrap()
+                    .0
+                    == 0
+                    && eligible_active_session()
+                {
+                    terminate_if_same(&app);
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "disposable app was not blocked: foreground={seen}, eligible={}",
+            eligible_active_session()
+        );
+    }
+
+    #[test]
     fn interval_requires_same_process_and_eligible_endpoints() {
         let process = ForegroundProcess {
             window: HWND::default(),

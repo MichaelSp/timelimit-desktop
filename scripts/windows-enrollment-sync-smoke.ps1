@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([ValidateRange(10,600)][int]$TimeoutSeconds = 120, [switch]$SelfTest)
+param([ValidateRange(10,600)][int]$TimeoutSeconds = 120, [switch]$SelfTest, [switch]$LocalBlock)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -36,6 +36,14 @@ static class SmokeWindow {
     & $csc /nologo /target:winexe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$exe" $source
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Compiling disposable target failed.' }
     Write-Host "Disposable app ID: $name"
+    if ($LocalBlock) {
+        $env:TIMELIMIT_SMOKE_EXE = $exe
+        try {
+            & cargo test --manifest-path "$PSScriptRoot/../src-tauri/Cargo.toml" --lib windows_disposable_block -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { throw 'Local Windows enforcement failed' }
+        } finally { Remove-Item Env:TIMELIMIT_SMOKE_EXE }
+        return
+    }
     $child = Start-Process -FilePath $exe -PassThru
     Write-Host "Target started (PID $($child.Id)). Foreground it briefly for discovery."
     Write-Host 'Enroll using the desktop UI and verify a successful sync. Assign this exact Windows app ID to a blocked category in the parent UI, then sync again.'
