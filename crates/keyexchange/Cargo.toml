@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-aes = "0.8.4"
+aes = "0.9.0"
 rand = "0.10.2"
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
 xeddsa = "1.1.0"
