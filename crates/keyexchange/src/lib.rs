@@ -4,7 +4,7 @@
 //! work. XEdDSA uses the same X25519 key material as the Android implementation.
 
 use aes::{
-    cipher::{BlockDecrypt, BlockEncrypt, KeyInit},
+    cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit},
     Aes128,
 };
 use rand::RngExt;
