@@ -2523,8 +2523,16 @@ impl<S: EnrollmentStorage> Connection<S> {
             body["desktopCheckpoint"] = json!({ "id": id, "payloadSha256": payload_sha256 });
         }
         let response: Value = request(transport, &enrollment.server, "sync/push-actions", body)?;
-        if response.get("shouldDoFullSync").and_then(Value::as_bool) != Some(false) {
-            return Err(Error::DesktopSyncUnavailable);
+        match response.get("shouldDoFullSync").and_then(Value::as_bool) {
+            Some(false) => {}
+            Some(true) if standard_upload => {
+                store
+                    .quarantine_android_conflict(&enrollment.policy_binding, &batch)
+                    .map_err(|_| Error::Transport)?;
+                return Ok(());
+            }
+            Some(true) => return Err(Error::DesktopSyncUnavailable),
+            None => return Err(Error::InvalidResponse),
         }
         if !standard_upload {
             let receipt = response
@@ -3109,6 +3117,74 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn standard_conflict_does_not_prevent_a_fresh_policy_pull() {
+        struct Server {
+            pulls: std::cell::Cell<u32>,
+        }
+        impl Transport for Server {
+            fn post(&self, _: Url, body: Value) -> Result<HttpResponse, Error> {
+                let result = if body.get("deviceAuthToken").is_none() {
+                    json!({"deviceAuthToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ownDeviceId":"DEV123","data":{"fullVersion":0,"apiLevel":9}})
+                } else if body.get("actions").is_some() {
+                    assert!(body.get("desktopCheckpoint").is_none());
+                    json!({"shouldDoFullSync":true})
+                } else {
+                    self.pulls.set(self.pulls.get() + 1);
+                    let fixture = desktop_snapshot();
+                    json!({"fullVersion":1,"apiLevel":9,
+                        "devices":{"version":1,"data":[{"deviceId":"DEV123","currentUserId":"CHD123"}]},
+                        "users":{"data":[{"id":"CHD123","type":"child","timeZone":"Europe/Berlin",
+                            "disableLimitsUntil":0,"flags":0,"categoryForNotAssignedApps":"",
+                            "blockedTimes":"","relaxPrimaryDevice":true,"currentDevice":""}]},
+                        "categoryBase":fixture["desktopPolicy"]["categoryBase"], "rules":fixture["desktopPolicy"]["rules"],
+                        "usedTimes":fixture["desktopPolicy"]["usedTimes"],
+                        "categoryApp":[{"categoryId":"CAT123","version":"v1","apps":["windows.app.x6e6f74657061642e657865"]}]
+                    })
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&result).unwrap(),
+                })
+            }
+            fn get(&self, _: Url) -> Result<HttpResponse, Error> {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: br#"{"ms":1800000000000}"#.to_vec(),
+                })
+            }
+        }
+        let server = Server {
+            pulls: std::cell::Cell::new(0),
+        };
+        let mut connection = Connection::new(TestStorage);
+        connection
+            .register(&server, "http://localhost:8080", "code", "name", "model")
+            .unwrap();
+        let binding = connection.policy_enrollment_binding().unwrap().to_owned();
+        let mut store = Store::new(
+            SqliteConnection::open_in_memory().unwrap(),
+            Limits {
+                max_pending: 64,
+                max_payload_bytes: 800 * 1024,
+            },
+        )
+        .unwrap();
+        connection
+            .queue_supplied_daily_usage_delta(&mut store, "CAT123", 20, "interval", 1000, 0)
+            .unwrap();
+        let mut times = [100, 150, 200, 250, 250].into_iter();
+        let snapshot = connection
+            .sync_with_store_and_monotonic_clock(&server, &mut store, || times.next().unwrap())
+            .unwrap();
+        assert_eq!(snapshot.health, PolicyHealth::Ready);
+        assert_eq!(server.pulls.get(), 1);
+        assert!(store.pending_desktop_actions(&binding).unwrap().is_empty());
+        assert_eq!(store.android_conflict_batches(&binding).unwrap().len(), 1);
+        assert_eq!(store.local_usage_effects(&binding).unwrap().len(), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn standard_android_upload_acknowledges_only_unambiguous_response() {
         struct AndroidUpload(bool);
         impl Transport for AndroidUpload {
@@ -3153,11 +3229,12 @@ mod tests {
         connection
             .queue_supplied_daily_usage_delta(&mut store, "ABC123", 20_000, "interval-2", 1_000, 0)
             .unwrap();
-        assert_eq!(
-            connection.transmit_desktop_outbox(&AndroidUpload(true), &mut store),
-            Err(Error::DesktopSyncUnavailable)
-        );
-        assert_eq!(store.pending_desktop_actions(&binding).unwrap().len(), 1);
+        connection
+            .transmit_desktop_outbox(&AndroidUpload(true), &mut store)
+            .unwrap();
+        assert!(store.pending_desktop_actions(&binding).unwrap().is_empty());
+        assert_eq!(store.android_conflict_batches(&binding).unwrap().len(), 1);
+        assert_eq!(store.local_usage_effects(&binding).unwrap().len(), 2);
     }
 
     #[cfg(target_os = "windows")]

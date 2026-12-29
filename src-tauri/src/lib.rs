@@ -242,11 +242,18 @@ impl EnrollmentStorage for UnavailableEnrollmentStorage {
 #[tauri::command]
 #[cfg(not(target_os = "macos"))]
 fn get_connection_status(state: State<'_, ServerState>) -> Result<ConnectionStatus, &'static str> {
-    state
+    let connection = state
         .connection
         .try_lock()
-        .map(|connection| connection.status())
-        .map_err(|_| "Server operation in progress or unavailable.")
+        .map_err(|_| "Server operation in progress or unavailable.")?;
+    let mut status = connection.status();
+    if let Some(binding) = connection.policy_enrollment_binding() {
+        if has_android_conflicts(&state.store, binding)? {
+            status.last_error =
+                Some("Some usage updates have an uncertain server outcome and need attention.");
+        }
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -331,6 +338,9 @@ fn register(
             |error| error.message(),
         ));
     }
+    if outcome.unresolved_conflicts {
+        return Err("The device is registered, but some usage updates have an uncertain server outcome and need attention.");
+    }
     Ok(outcome.status)
 }
 
@@ -340,6 +350,7 @@ struct PolicyRefreshOutcome {
     pull_error: Option<timelimit_protocol::Error>,
     transient_network_failure: bool,
     capability_error: Option<timelimit_protocol::Error>,
+    unresolved_conflicts: bool,
 }
 
 fn policy_pull_usable(pull_succeeded: bool, trusted_clock_available: bool) -> bool {
@@ -396,6 +407,7 @@ fn register_with_policy_refresh(
         pull_error,
         transient_network_failure: false,
         capability_error: None,
+        unresolved_conflicts: has_android_conflicts(store, &binding)?,
     })
 }
 
@@ -424,6 +436,9 @@ fn sync(server: &ServerState) -> Result<ConnectionStatus, &'static str> {
     }
     if outcome.capability_error.is_some() {
         return Err("Policy was synchronized, but desktop capability registration failed.");
+    }
+    if outcome.unresolved_conflicts {
+        return Err("Policy synchronized, but some usage updates have an uncertain server outcome and need attention.");
     }
     Ok(outcome.status)
 }
@@ -466,7 +481,21 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
         pull_error,
         transient_network_failure,
         capability_error,
+        unresolved_conflicts: has_android_conflicts(store, &binding)?,
     })
+}
+
+fn has_android_conflicts(
+    store: &Arc<Mutex<Option<Store>>>,
+    binding: &str,
+) -> Result<bool, &'static str> {
+    let guard = store
+        .lock()
+        .map_err(|_| "Local policy storage unavailable.")?;
+    let store = guard.as_ref().ok_or("Local policy storage unavailable.")?;
+    store
+        .has_android_conflicts(binding)
+        .map_err(|_| "Local policy storage unavailable.")
 }
 
 fn sync_with_durable_requests(
@@ -932,6 +961,20 @@ mod tests {
 
     fn memory_store() -> Store {
         Store::new(Connection::open_in_memory().unwrap(), STORE_LIMITS).unwrap()
+    }
+
+    #[test]
+    fn unresolved_standard_upload_conflict_is_visible_after_sync() {
+        let binding = "a".repeat(64);
+        let mut store = memory_store();
+        store
+            .queue_desktop_action(&binding, br#"{"type":"test"}"#)
+            .unwrap();
+        let batch = store.desktop_inflight_batch(&binding, 50).unwrap();
+        store.quarantine_android_conflict(&binding, &batch).unwrap();
+        let storage = Arc::new(Mutex::new(Some(store)));
+        assert!(has_android_conflicts(&storage, &binding).unwrap());
+        assert!(!has_android_conflicts(&storage, &"b".repeat(64)).unwrap());
     }
 
     #[cfg(not(target_os = "macos"))]

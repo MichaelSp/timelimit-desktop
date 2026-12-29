@@ -7,6 +7,8 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+mod android_conflict;
+
 const MAX_POLICY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_POLICY_ITEMS: usize = 4096;
 const MAX_POLICY_TEXT_BYTES: usize = 512;
@@ -707,7 +709,7 @@ impl Store {
                  CREATE TABLE key_request_sender_state (enrollment_binding TEXT NOT NULL, sender_id TEXT NOT NULL, high_water INTEGER NOT NULL CHECK (high_water >= 0), PRIMARY KEY (enrollment_binding, sender_id));
                  PRAGMA user_version = 6;",
             )?,
-            6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 => (),
+            6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 => (),
             other => return Err(Error::UnsupportedSchema(other)),
         }
         // Schema 7 adds an independent local usage overlay and interval
@@ -825,6 +827,8 @@ impl Store {
             );
             PRAGMA user_version = 14;",
         )?;
+        transaction.execute_batch(android_conflict::ANDROID_CONFLICT_SCHEMA)?;
+        transaction.pragma_update(None, "user_version", 15)?;
         let (count, largest): (u64, u64) = transaction.query_row(
             "SELECT count(*), coalesce(max(length(payload)), 0) FROM outbox",
             [],
@@ -1565,6 +1569,20 @@ impl Store {
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
+        let conflict_ranges: Vec<(i64, i64)> = {
+            let mut statement = tx.prepare(
+                "SELECT first_action, last_action FROM android_conflict_batch WHERE enrollment_binding=?1"
+            )?;
+            let rows = statement.query_map([&snapshot.enrollment_binding], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let is_ambiguous = |action: i64| {
+            conflict_ranges
+                .iter()
+                .any(|&(first, last)| first <= action && action <= last)
+        };
         let mut all_groups =
             std::collections::BTreeMap::<(String, u64), Vec<(i64, u64, u64, u64, u64, i64)>>::new();
         let mut acknowledged_groups =
@@ -1583,8 +1601,9 @@ impl Store {
                     *extra_baseline,
                     *extra_day,
                 ));
-            if acknowledged_through
-                .is_some_and(|through| *action >= 0 && (*action as u64) <= through)
+            if !is_ambiguous(*action)
+                && acknowledged_through
+                    .is_some_and(|through| *action >= 0 && (*action as u64) <= through)
             {
                 acknowledged_groups
                     .entry((category.clone(), *day))
@@ -1680,6 +1699,7 @@ impl Store {
         )?;
         for (action, category, day, _, used, extra, _, _) in effects {
             if action < 0
+                || is_ambiguous(action)
                 || !acknowledged_through.is_some_and(|through| action as u64 <= through)
                 || !covered.contains(&(category.clone(), day))
             {
@@ -2592,14 +2612,14 @@ mod tests {
                 .connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            14
+            15
         );
         assert_eq!(store.status().unwrap().total_ms, 0);
         let connection = Connection::open_in_memory().unwrap();
-        connection.pragma_update(None, "user_version", 15).unwrap();
+        connection.pragma_update(None, "user_version", 16).unwrap();
         assert!(matches!(
             Store::new(connection, LIMITS),
-            Err(Error::UnsupportedSchema(15))
+            Err(Error::UnsupportedSchema(16))
         ));
         for limits in [
             Limits {
@@ -2797,7 +2817,7 @@ mod tests {
                     .connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
-                14
+                15
             );
             assert_eq!(
                 store
@@ -3375,6 +3395,59 @@ mod tests {
             );
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_usage_survives_later_receipt_and_large_server_totals() {
+        let mut store = usage_store();
+        store.save_policy_snapshot(&ready_snapshot(100)).unwrap();
+        store
+            .commit_supplied_daily_usage_delta(
+                ENROLLMENT_BINDING,
+                "ABC123",
+                20,
+                "conflict",
+                20,
+                0,
+                &usage_payload("ABC123", 20, 20, 0),
+            )
+            .unwrap();
+        let batch = store
+            .desktop_inflight_batch(ENROLLMENT_BINDING, 50)
+            .unwrap();
+        store
+            .quarantine_android_conflict(ENROLLMENT_BINDING, &batch)
+            .unwrap();
+        store
+            .commit_supplied_daily_usage_delta(
+                ENROLLMENT_BINDING,
+                "ABC123",
+                20,
+                "later",
+                30,
+                0,
+                &usage_payload("ABC123", 20, 30, 0),
+            )
+            .unwrap();
+        let later = store
+            .desktop_inflight_batch(ENROLLMENT_BINDING, 50)
+            .unwrap();
+        store
+            .acknowledge_desktop_batch(ENROLLMENT_BINDING, &later)
+            .unwrap();
+        store
+            .save_policy_snapshot_after_receipt(&ready_snapshot(10_000), 1)
+            .unwrap();
+        let remaining = store.local_usage_effects(ENROLLMENT_BINDING).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].action_number, Some(0));
+        assert_eq!(
+            store
+                .android_conflict_batches(ENROLLMENT_BINDING)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
