@@ -1,5 +1,7 @@
 //! Read-only local status. No observer, policy evaluation, accounting, or enforcement.
 
+pub mod category_hierarchy;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnforcementLevel {
     Observe,
@@ -233,6 +235,72 @@ pub mod session_duration {
                 duration_ms: duration_ms as u64,
             })
         }
+
+        pub fn last_usage_ms(&self) -> u64 {
+            self.last_usage_ms
+        }
+        pub fn duration_ms(&self) -> u64 {
+            self.duration_ms
+        }
+    }
+
+    /// Applies one Android session slot to a category's history. The caller
+    /// must persist the result atomically with the corresponding usage action.
+    /// Android/server use a five-second tolerance when extending sessions.
+    pub fn account_slot(
+        history: &mut Vec<History>,
+        slot: History,
+        timestamp_ms: u64,
+        used_ms: u64,
+    ) -> Result<(), InvalidData> {
+        if timestamp_ms == 0
+            || timestamp_ms > 9_007_199_254_740_991
+            || used_ms > i32::MAX as u64
+            || used_ms > timestamp_ms
+        {
+            return Err(InvalidData::Timestamp);
+        }
+        let start = timestamp_ms - used_ms;
+        let fits = |item: &History| {
+            item.start >= slot.start
+                && item.end <= slot.end
+                && item.maximum_ms >= slot.maximum_ms
+                && item.pause_ms <= slot.pause_ms
+        };
+        let extends = |item: &History| {
+            i128::from(start) <= i128::from(item.last_usage_ms) + i128::from(item.pause_ms) - 5_000
+        };
+        let existing = history.iter().position(|item| {
+            item.start == slot.start
+                && item.end == slot.end
+                && item.maximum_ms == slot.maximum_ms
+                && item.pause_ms == slot.pause_ms
+        });
+        let baseline = match existing {
+            Some(index) if extends(&history[index]) => history[index].duration_ms,
+            _ => history
+                .iter()
+                .filter(|item| fits(item) && extends(item))
+                .map(|item| item.duration_ms)
+                .max()
+                .unwrap_or(0),
+        };
+        let duration_ms = baseline
+            .checked_add(used_ms)
+            .filter(|v| *v <= 9_007_199_254_740_991)
+            .ok_or(InvalidData::Duration)?;
+        let updated = History {
+            last_usage_ms: existing
+                .map_or(timestamp_ms, |i| history[i].last_usage_ms.max(timestamp_ms)),
+            duration_ms,
+            ..slot
+        };
+        if let Some(index) = existing {
+            history[index] = updated;
+        } else {
+            history.push(updated);
+        }
+        Ok(())
     }
 
     fn minutes(start: i32, end: i32) -> Result<(u16, u16), InvalidData> {
@@ -293,7 +361,34 @@ pub mod session_duration {
 
 #[cfg(test)]
 mod session_duration_tests {
-    use super::session_duration::{remaining, History, InvalidData, Rule};
+    use super::session_duration::{account_slot, remaining, History, InvalidData, Rule};
+
+    #[test]
+    fn accounting_extends_and_resets_at_android_tolerance_boundary() {
+        let slot = History::new(0, 1439, 60_000, 30_000, 0, 0).unwrap();
+        let mut history = vec![];
+        account_slot(&mut history, slot, 100_000, 1_000).unwrap();
+        account_slot(&mut history, slot, 126_000, 1_000).unwrap();
+        assert_eq!(history[0].duration_ms(), 2_000);
+        account_slot(&mut history, slot, 152_001, 1_000).unwrap();
+        assert_eq!(history[0].duration_ms(), 1_000);
+        assert_eq!(history[0].last_usage_ms(), 152_001);
+        let before = history.clone();
+        assert_eq!(
+            account_slot(&mut history, slot, 1, 2),
+            Err(InvalidData::Timestamp)
+        );
+        assert_eq!(history, before);
+    }
+
+    #[test]
+    fn new_slot_inherits_maximum_fitting_session_duration() {
+        let old = History::new(100, 200, 80_000, 20_000, 100_000, 12_000).unwrap();
+        let slot = History::new(0, 1439, 60_000, 30_000, 0, 0).unwrap();
+        let mut history = vec![old];
+        account_slot(&mut history, slot, 110_000, 1_000).unwrap();
+        assert_eq!(history[1].duration_ms(), 13_000);
+    }
 
     fn rule(max: i32, pause: i32) -> Rule {
         Rule::new(1, 60, 120, max, pause, None).unwrap()

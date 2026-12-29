@@ -1416,6 +1416,73 @@ pub fn encode_add_used_time_v2(
     }))
 }
 
+/// A session slot in Android's ADD_USED_TIME_V2 action, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SessionDurationSlot {
+    pub start_minute: u16,
+    pub end_minute: u16,
+    pub max_session_duration_ms: u32,
+    pub session_pause_duration_ms: u32,
+}
+
+/// Encodes an Android session-aware action. This is only an encoding primitive:
+/// callers must durably commit matching local session effects with the outbox.
+pub fn encode_add_used_time_v2_with_sessions(
+    category_id: &str,
+    day_epoch: u64,
+    used_ms: u64,
+    extra_ms: u64,
+    trusted_timestamp_ms: u64,
+    slots: &[SessionDurationSlot],
+) -> Result<Vec<u8>, Error> {
+    // Reuse existing validation and preserve exactly the old payload when the
+    // session extension is absent.
+    let legacy = encode_add_used_time_v2(category_id, day_epoch, used_ms, extra_ms)?;
+    if slots.is_empty() {
+        return if trusted_timestamp_ms == 0 {
+            Ok(legacy)
+        } else {
+            Err(Error::InvalidInput)
+        };
+    }
+    if trusted_timestamp_ms == 0
+        || trusted_timestamp_ms > MAX_SAFE_INTEGER
+        || trusted_timestamp_ms < used_ms
+        || slots.len() > MAX_ITEMS
+    {
+        return Err(Error::InvalidInput);
+    }
+    let mut sorted = slots.to_vec();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|pair| pair[0] == pair[1])
+        || sorted.iter().any(|slot| {
+            slot.start_minute > slot.end_minute
+                || slot.end_minute > 1439
+                || slot.max_session_duration_ms == 0
+                || u64::from(slot.max_session_duration_ms) > ANDROID_INT_MAX
+                || slot.session_pause_duration_ms == 0
+                || u64::from(slot.session_pause_duration_ms) > ANDROID_INT_MAX
+        })
+    {
+        return Err(Error::InvalidInput);
+    }
+    let encoded_slots: Vec<_> = sorted
+        .iter()
+        .map(|slot| {
+            json!([
+                slot.start_minute,
+                slot.end_minute,
+                slot.max_session_duration_ms,
+                slot.session_pause_duration_ms
+            ])
+        })
+        .collect();
+    canonical_action(json!({
+        "type": "ADD_USED_TIME_V2", "d": day_epoch, "t": trusted_timestamp_ms,
+        "i": [{ "categoryId": category_id, "tta": used_ms, "etts": extra_ms, "sdl": encoded_slots }]
+    }))
+}
+
 struct Enrollment {
     server: Url,
     token: Zeroizing<String>,
@@ -3505,6 +3572,65 @@ mod tests {
         assert_eq!(category.session_durations[0].end_minute, 1439);
         session["usedTimes"][0]["sessionDurations"][0]["em"] = json!(1440);
         assert_eq!(parse_policy_snapshot(&session), Err(Error::InvalidResponse));
+    }
+
+    #[test]
+    fn session_usage_action_uses_android_wire_shape_and_stable_slot_order() {
+        let a = SessionDurationSlot {
+            start_minute: 10,
+            end_minute: 100,
+            max_session_duration_ms: 60_000,
+            session_pause_duration_ms: 30_000,
+        };
+        let b = SessionDurationSlot {
+            start_minute: 0,
+            end_minute: 1439,
+            max_session_duration_ms: 90_000,
+            session_pause_duration_ms: 40_000,
+        };
+        let encoded =
+            encode_add_used_time_v2_with_sessions("ABC123", 20, 1_000, 10, 50_000, &[a, b])
+                .unwrap();
+        assert_eq!(
+            encoded,
+            encode_add_used_time_v2_with_sessions("ABC123", 20, 1_000, 10, 50_000, &[b, a])
+                .unwrap()
+        );
+        let value: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            value,
+            json!({"type":"ADD_USED_TIME_V2", "d":20, "t":50_000, "i":[{"categoryId":"ABC123", "tta":1_000, "etts":10, "sdl":[[0,1439,90_000,40_000],[10,100,60_000,30_000]]}]})
+        );
+        assert_eq!(
+            encode_add_used_time_v2_with_sessions("ABC123", 20, 1_000, 10, 0, &[]),
+            encode_add_used_time_v2("ABC123", 20, 1_000, 10)
+        );
+        assert_eq!(
+            encode_add_used_time_v2_with_sessions("ABC123", 20, 1_000, 10, 50_000, &[a, a]),
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(
+            encode_add_used_time_v2_with_sessions("ABC123", 20, 1_000, 10, 0, &[a]),
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(
+            encode_add_used_time_v2_with_sessions("ABC123", 20, 1_000, 10, 500, &[a]),
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(
+            encode_add_used_time_v2_with_sessions(
+                "ABC123",
+                20,
+                1_000,
+                10,
+                50_000,
+                &[SessionDurationSlot {
+                    end_minute: 1440,
+                    ..a
+                }]
+            ),
+            Err(Error::InvalidInput)
+        );
     }
 
     #[test]
