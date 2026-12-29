@@ -242,6 +242,9 @@ pub mod session_duration {
         pub fn duration_ms(&self) -> u64 {
             self.duration_ms
         }
+        pub fn coordinates(&self) -> (u16, u16, u32, u32) {
+            (self.start, self.end, self.maximum_ms, self.pause_ms)
+        }
     }
 
     /// Applies one Android session slot to a category's history. The caller
@@ -303,6 +306,30 @@ pub mod session_duration {
         Ok(())
     }
 
+    /// Apply all slots belonging to one usage action as a single operation.
+    /// Slots are processed in wire order, matching the server transaction: a
+    /// later slot may inherit an earlier slot's updated duration.
+    /// Persistence and outbox atomicity remain the caller's responsibility.
+    pub fn account_slots(
+        history: &mut Vec<History>,
+        slots: &[History],
+        timestamp_ms: u64,
+        used_ms: u64,
+    ) -> Result<(), InvalidData> {
+        let mut updated = history.clone();
+        for (index, slot) in slots.iter().copied().enumerate() {
+            if slots[..index].iter().any(|other| {
+                (other.start, other.end, other.maximum_ms, other.pause_ms)
+                    == (slot.start, slot.end, slot.maximum_ms, slot.pause_ms)
+            }) {
+                return Err(InvalidData::Duration);
+            }
+            account_slot(&mut updated, slot, timestamp_ms, used_ms)?;
+        }
+        *history = updated;
+        Ok(())
+    }
+
     fn minutes(start: i32, end: i32) -> Result<(u16, u16), InvalidData> {
         if start < 0 || end > 1439 || start > end {
             return Err(InvalidData::Minute);
@@ -361,7 +388,35 @@ pub mod session_duration {
 
 #[cfg(test)]
 mod session_duration_tests {
-    use super::session_duration::{account_slot, remaining, History, InvalidData, Rule};
+    use super::session_duration::{
+        account_slot, account_slots, remaining, History, InvalidData, Rule,
+    };
+
+    #[test]
+    fn multi_slot_action_is_atomic_and_follows_server_order() {
+        let narrow = History::new(100, 200, 80_000, 20_000, 0, 0).unwrap();
+        let wide = History::new(0, 1439, 60_000, 30_000, 0, 0).unwrap();
+        let mut history = vec![];
+        account_slots(&mut history, &[narrow, wide], 100_000, 1_000).unwrap();
+        assert_eq!(
+            history.iter().map(History::duration_ms).collect::<Vec<_>>(),
+            vec![1_000, 2_000]
+        );
+        let mut reversed = vec![];
+        account_slots(&mut reversed, &[wide, narrow], 100_000, 1_000).unwrap();
+        assert_eq!(
+            reversed
+                .iter()
+                .map(History::duration_ms)
+                .collect::<Vec<_>>(),
+            vec![1_000, 1_000]
+        );
+        let before = history.clone();
+        assert!(account_slots(&mut history, &[narrow, narrow], 101_000, 1_000).is_err());
+        assert_eq!(history, before);
+        assert!(account_slots(&mut history, &[wide], 1, 2).is_err());
+        assert_eq!(history, before);
+    }
 
     #[test]
     fn accounting_extends_and_resets_at_android_tolerance_boundary() {

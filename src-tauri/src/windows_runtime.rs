@@ -506,6 +506,19 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
                     if matching.next().is_some() || app.device_id != device_id {
                         return;
                     }
+                    // A daily snapshot cannot prove whether unresolved session
+                    // actions are included in the server's aggregate history.
+                    // Do not account or enforce this category on an ambiguous
+                    // basis, even if a later policy no longer has session rules.
+                    let Ok(session_effects) = store.local_session_effects(&binding) else {
+                        return;
+                    };
+                    if session_effects
+                        .iter()
+                        .any(|effect| effect.category_id == category.category_id)
+                    {
+                        return;
+                    }
                     let Some((remaining, normal_remaining, day)) =
                         evaluate_category(category, now_ms, clock.time_zone(), &effects)
                     else {

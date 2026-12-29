@@ -2239,6 +2239,52 @@ impl<S: EnrollmentStorage> Connection<S> {
             })
     }
 
+    /// Queue the exact ordered session action with its durable local replay
+    /// record. This does not activate unsupported session policies.
+    pub fn queue_supplied_session_usage_delta(
+        &mut self,
+        store: &mut Store,
+        category_id: &str,
+        day_epoch: u64,
+        interval_id: &str,
+        used_ms: u64,
+        extra_ms: u64,
+        trusted_timestamp_ms: u64,
+        slots: &[SessionDurationSlot],
+    ) -> Result<u64, Error> {
+        let binding = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::NotRegistered)?
+            .policy_binding
+            .clone();
+        if slots.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        let action = encode_add_used_time_v2_with_sessions(
+            category_id,
+            day_epoch,
+            used_ms,
+            extra_ms,
+            trusted_timestamp_ms,
+            slots,
+        )?;
+        store
+            .commit_supplied_session_usage_delta(
+                &binding,
+                category_id,
+                day_epoch,
+                interval_id,
+                used_ms,
+                extra_ms,
+                &action,
+            )
+            .map_err(|error| match error {
+                timelimit_store::Error::DuplicateInterval => Error::DuplicateUsageDelta,
+                _ => Error::Transport,
+            })
+    }
+
     /// Registers the persisted desktop capability before a format-3 key is
     /// available. This contains no inventory or local identity.
     pub fn register_desktop_capability(

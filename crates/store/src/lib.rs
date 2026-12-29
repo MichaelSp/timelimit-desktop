@@ -68,6 +68,71 @@ fn payload_matches_usage(
             })
 }
 
+fn session_payload_matches_usage(
+    payload: &[u8],
+    category_id: &str,
+    day_epoch: u64,
+    used_ms: u64,
+    extra_ms: u64,
+) -> bool {
+    let Ok(mut action) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let Some(object) = action.as_object_mut() else {
+        return false;
+    };
+    let Some(timestamp) = object.remove("t").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    if timestamp == 0 || timestamp > MAX_JS_SAFE_INTEGER || timestamp < used_ms {
+        return false;
+    }
+    let Some(items) = object.get_mut("i").and_then(|v| v.as_array_mut()) else {
+        return false;
+    };
+    if items.len() != 1 {
+        return false;
+    }
+    let Some(item) = items[0].as_object_mut() else {
+        return false;
+    };
+    let Some(slots) = item.remove("sdl").and_then(|v| v.as_array().cloned()) else {
+        return false;
+    };
+    if slots.is_empty() || slots.len() > MAX_POLICY_ITEMS {
+        return false;
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for slot in slots {
+        let Some(values) = slot.as_array() else {
+            return false;
+        };
+        if values.len() != 4 {
+            return false;
+        }
+        let Some(numbers) = values
+            .iter()
+            .map(|v| v.as_u64())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        if numbers[0] > numbers[1]
+            || numbers[1] > 1439
+            || numbers[2] == 0
+            || numbers[2] > MAX_ANDROID_INT
+            || numbers[3] == 0
+            || numbers[3] > MAX_ANDROID_INT
+            || !keys.insert(numbers)
+        {
+            return false;
+        }
+    }
+    serde_json::to_vec(&action).ok().is_some_and(|plain| {
+        payload_matches_usage(&plain, category_id, day_epoch, used_ms, extra_ms)
+    })
+}
+
 fn local_usage_floor(
     tx: &rusqlite::Transaction<'_>,
     enrollment_binding: &str,
@@ -172,6 +237,15 @@ pub struct UsageEffect {
     pub extra_ms: u64,
 }
 
+/// A session-bearing action retained independently of its delivery receipt.
+/// The immutable payload supplies the timestamp and ordered slots for replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionEffect {
+    pub action_number: u64,
+    pub category_id: String,
+    pub payload: Vec<u8>,
+}
+
 /// An allowlisted policy cache. It deliberately has no child/user record,
 /// credential, server app-inventory record, ciphertext, or raw response field.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +338,72 @@ pub struct CachedSessionDuration {
     pub end_minute: u64,
     pub last_usage_ms: u64,
     pub last_session_duration_ms: u64,
+}
+
+/// Replay immutable wire actions over a pinned server baseline, in action and
+/// slot order. Invalid or incomplete inputs cannot establish reconciliation.
+fn replay_session_effects(
+    baseline: &[CachedSessionDuration],
+    payloads: &[Vec<u8>],
+) -> Option<Vec<CachedSessionDuration>> {
+    use timelimit_policy::session_duration::{account_slots, History};
+    let mut history = baseline
+        .iter()
+        .map(|item| {
+            History::new(
+                i32::try_from(item.start_minute).ok()?,
+                i32::try_from(item.end_minute).ok()?,
+                i32::try_from(item.max_session_duration_ms).ok()?,
+                i32::try_from(item.session_pause_duration_ms).ok()?,
+                i64::try_from(item.last_usage_ms).ok()?,
+                i64::try_from(item.last_session_duration_ms).ok()?,
+            )
+            .ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    for payload in payloads {
+        let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+        let timestamp = value.get("t")?.as_u64()?;
+        let item = value.get("i")?.as_array()?.first()?;
+        let used = item.get("tta")?.as_u64()?;
+        let slots = item
+            .get("sdl")?
+            .as_array()?
+            .iter()
+            .map(|slot| {
+                let slot = slot.as_array()?;
+                if slot.len() != 4 {
+                    return None;
+                }
+                History::new(
+                    i32::try_from(slot[0].as_u64()?).ok()?,
+                    i32::try_from(slot[1].as_u64()?).ok()?,
+                    i32::try_from(slot[2].as_u64()?).ok()?,
+                    i32::try_from(slot[3].as_u64()?).ok()?,
+                    0,
+                    0,
+                )
+                .ok()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        account_slots(&mut history, &slots, timestamp, used).ok()?;
+    }
+    Some(
+        history
+            .iter()
+            .map(|item| {
+                let (start, end, maximum, pause) = item.coordinates();
+                CachedSessionDuration {
+                    start_minute: start.into(),
+                    end_minute: end.into(),
+                    max_session_duration_ms: maximum.into(),
+                    session_pause_duration_ms: pause.into(),
+                    last_usage_ms: item.last_usage_ms(),
+                    last_session_duration_ms: item.duration_ms(),
+                }
+            })
+            .collect(),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,7 +707,7 @@ impl Store {
                  CREATE TABLE key_request_sender_state (enrollment_binding TEXT NOT NULL, sender_id TEXT NOT NULL, high_water INTEGER NOT NULL CHECK (high_water >= 0), PRIMARY KEY (enrollment_binding, sender_id));
                  PRAGMA user_version = 6;",
             )?,
-            6 | 7 | 8 | 9 | 10 | 11 | 12 => (),
+            6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 => (),
             other => return Err(Error::UnsupportedSchema(other)),
         }
         // Schema 7 adds an independent local usage overlay and interval
@@ -665,6 +805,25 @@ impl Store {
                 snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64)
             );
             PRAGMA user_version = 12;",
+        )?;
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS local_session_effects (
+                enrollment_binding TEXT NOT NULL CHECK (length(enrollment_binding) = 64),
+                action_number INTEGER NOT NULL CHECK (action_number >= 0),
+                category_id TEXT NOT NULL CHECK (length(category_id) = 6),
+                payload BLOB NOT NULL CHECK (typeof(payload) = 'blob' AND length(payload) > 0),
+                PRIMARY KEY (enrollment_binding, action_number)
+            );
+            PRAGMA user_version = 13;",
+        )?;
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS local_session_anchors (
+                enrollment_binding TEXT NOT NULL CHECK (length(enrollment_binding) = 64),
+                category_id TEXT NOT NULL CHECK (length(category_id) = 6),
+                history BLOB NOT NULL CHECK (typeof(history) = 'blob' AND length(history) > 0 AND length(history) <= 2097152),
+                PRIMARY KEY (enrollment_binding, category_id)
+            );
+            PRAGMA user_version = 14;",
         )?;
         let (count, largest): (u64, u64) = transaction.query_row(
             "SELECT count(*), coalesce(max(length(payload)), 0) FROM outbox",
@@ -1585,8 +1744,9 @@ impl Store {
             }
         }
         if let Some(acknowledged_through) = acknowledged_through {
+            // Aggregate session history does not prove action provenance; retain the receipt fence.
             let remaining: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM local_usage_effects WHERE enrollment_binding=?1 AND action_number<=?2)",
+                "SELECT EXISTS(SELECT 1 FROM local_usage_effects WHERE enrollment_binding=?1 AND action_number<=?2 UNION ALL SELECT 1 FROM local_session_effects WHERE enrollment_binding=?1 AND action_number<=?2)",
                 params![snapshot.enrollment_binding, acknowledged_through as i64], |row| row.get(0),
             )?;
             if !remaining {
@@ -1610,6 +1770,54 @@ impl Store {
         extra_ms: u64,
         payload: &[u8],
     ) -> Result<u64, Error> {
+        self.commit_supplied_usage(
+            enrollment_binding,
+            category_id,
+            day_epoch,
+            interval_id,
+            used_ms,
+            extra_ms,
+            payload,
+            false,
+        )
+    }
+
+    /// Queue a session-bearing action and retain its exact replay input in the
+    /// same transaction as the daily effect, interval tombstone and outbox.
+    /// Session effects are not retired by a delivery receipt or daily pull.
+    pub fn commit_supplied_session_usage_delta(
+        &mut self,
+        enrollment_binding: &str,
+        category_id: &str,
+        day_epoch: u64,
+        interval_id: &str,
+        used_ms: u64,
+        extra_ms: u64,
+        payload: &[u8],
+    ) -> Result<u64, Error> {
+        self.commit_supplied_usage(
+            enrollment_binding,
+            category_id,
+            day_epoch,
+            interval_id,
+            used_ms,
+            extra_ms,
+            payload,
+            true,
+        )
+    }
+
+    fn commit_supplied_usage(
+        &mut self,
+        enrollment_binding: &str,
+        category_id: &str,
+        day_epoch: u64,
+        interval_id: &str,
+        used_ms: u64,
+        extra_ms: u64,
+        payload: &[u8],
+        sessions: bool,
+    ) -> Result<u64, Error> {
         if !valid_usage_identity(enrollment_binding, category_id, day_epoch)
             || interval_id.is_empty()
             || interval_id.len() > MAX_INTERVAL_ID_BYTES
@@ -1620,7 +1828,11 @@ impl Store {
             || (used_ms == 0 && extra_ms == 0)
             || payload.is_empty()
             || payload.len() > self.limits.max_payload_bytes
-            || !payload_matches_usage(payload, category_id, day_epoch, used_ms, extra_ms)
+            || !(if sessions {
+                session_payload_matches_usage(payload, category_id, day_epoch, used_ms, extra_ms)
+            } else {
+                payload_matches_usage(payload, category_id, day_epoch, used_ms, extra_ms)
+            })
         {
             return Err(if used_ms == 0 && extra_ms == 0 {
                 Error::ZeroUsage
@@ -1767,6 +1979,21 @@ impl Store {
             "INSERT INTO desktop_outbox (action_number, enrollment_binding, payload) VALUES (?1, ?2, ?3)",
             params![number, enrollment_binding, payload],
         )?;
+        if sessions {
+            // An anchor is trustworthy only when no older session action is
+            // already awaiting proof; never invent one during migration.
+            let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM local_session_effects WHERE enrollment_binding=?1 AND category_id=?2)", params![enrollment_binding, category_id], |row| row.get(0))?;
+            if !existing {
+                let history: Option<String> = tx.query_row(
+                    "SELECT coalesce(json_extract(category.value, '$.session_durations'), '[]') FROM policy_snapshot, json_each(policy_snapshot.policy, '$.categories') AS category WHERE policy_snapshot.id=1 AND policy_snapshot.enrollment_binding=?1 AND json_extract(category.value, '$.category_id')=?2",
+                    params![enrollment_binding, category_id], |row| row.get(0),
+                ).optional()?;
+                if let Some(history) = history {
+                    tx.execute("INSERT OR REPLACE INTO local_session_anchors (enrollment_binding, category_id, history) VALUES (?1, ?2, ?3)", params![enrollment_binding, category_id, history.as_bytes()])?;
+                }
+            }
+            tx.execute("INSERT INTO local_session_effects (enrollment_binding, action_number, category_id, payload) VALUES (?1, ?2, ?3, ?4)", params![enrollment_binding, number, category_id, payload])?;
+        }
         tx.execute(
             "INSERT INTO local_usage_effects
              (enrollment_binding, action_number, category_id, day_epoch, baseline_ms, used_ms, extra_ms, extra_baseline_ms, extra_baseline_day)
@@ -1789,6 +2016,51 @@ impl Store {
         )?;
         tx.commit()?;
         u64::try_from(number).map_err(|_| Error::Overflow)
+    }
+
+    /// Ordered replay inputs. They remain until session-specific reconciliation
+    /// is implemented; callers must not treat a receipt as proof of inclusion.
+    pub fn local_session_effects(
+        &self,
+        enrollment_binding: &str,
+    ) -> Result<Vec<SessionEffect>, Error> {
+        let mut statement = self.connection.prepare("SELECT action_number, category_id, payload FROM local_session_effects WHERE enrollment_binding=?1 ORDER BY action_number")?;
+        let rows = statement.query_map([enrollment_binding], |row| {
+            Ok(SessionEffect {
+                action_number: nonnegative(row, 0)?,
+                category_id: row.get(1)?,
+                payload: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Project the locally queued actions from their pinned pre-action history.
+    /// This is not a reconciliation proof or a complete view of other devices;
+    /// it must not be used to activate policy or retire effects.
+    pub fn projected_session_history(
+        &self,
+        enrollment_binding: &str,
+        category_id: &str,
+    ) -> Result<Option<Vec<CachedSessionDuration>>, Error> {
+        let anchor: Option<Vec<u8>> = self.connection.query_row(
+            "SELECT history FROM local_session_anchors WHERE enrollment_binding=?1 AND category_id=?2",
+            params![enrollment_binding, category_id], |row| row.get(0),
+        ).optional()?;
+        let Some(anchor) = anchor else {
+            return Ok(None);
+        };
+        let baseline = serde_json::from_slice::<Vec<CachedSessionDuration>>(&anchor)
+            .map_err(|_| Error::InvalidPayload)?;
+        let effects = self
+            .local_session_effects(enrollment_binding)?
+            .into_iter()
+            .filter(|effect| effect.category_id == category_id)
+            .map(|effect| effect.payload)
+            .collect::<Vec<_>>();
+        replay_session_effects(&baseline, &effects)
+            .map(Some)
+            .ok_or(Error::InvalidPayload)
     }
 
     /// Current server key-request cursor, scoped to one enrollment identity.
@@ -2320,14 +2592,14 @@ mod tests {
                 .connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            12
+            14
         );
         assert_eq!(store.status().unwrap().total_ms, 0);
         let connection = Connection::open_in_memory().unwrap();
-        connection.pragma_update(None, "user_version", 13).unwrap();
+        connection.pragma_update(None, "user_version", 15).unwrap();
         assert!(matches!(
             Store::new(connection, LIMITS),
-            Err(Error::UnsupportedSchema(13))
+            Err(Error::UnsupportedSchema(15))
         ));
         for limits in [
             Limits {
@@ -2344,6 +2616,164 @@ mod tests {
                 Err(Error::InvalidLimits)
             ));
         }
+    }
+
+    #[test]
+    fn session_effect_and_outbox_commit_together_and_survive_reopen() {
+        let limits = Limits {
+            max_payload_bytes: 4096,
+            ..LIMITS
+        };
+        let path = std::env::temp_dir().join(format!(
+            "timelimit-session-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let payload = br#"{"type":"ADD_USED_TIME_V2","d":20000,"t":50000,"i":[{"categoryId":"ABC123","tta":1000,"etts":0,"sdl":[[0,1439,60000,30000]]}]}"#;
+        {
+            let mut store = Store::new(Connection::open(&path).unwrap(), limits).unwrap();
+            let number = store
+                .commit_supplied_session_usage_delta(
+                    ENROLLMENT_BINDING,
+                    "ABC123",
+                    20000,
+                    "session-1",
+                    1000,
+                    0,
+                    payload,
+                )
+                .unwrap();
+            assert_eq!(
+                store.local_session_effects(ENROLLMENT_BINDING).unwrap()[0].action_number,
+                number
+            );
+            assert!(matches!(
+                store.commit_supplied_session_usage_delta(
+                    ENROLLMENT_BINDING,
+                    "ABC123",
+                    20000,
+                    "session-1",
+                    1000,
+                    0,
+                    payload
+                ),
+                Err(Error::DuplicateInterval)
+            ));
+            assert!(store
+                .commit_supplied_session_usage_delta(
+                    ENROLLMENT_BINDING,
+                    "ABC123",
+                    20000,
+                    "session-2",
+                    999,
+                    0,
+                    payload
+                )
+                .is_err());
+            assert_eq!(
+                store
+                    .pending_desktop_actions(ENROLLMENT_BINDING)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        {
+            let mut store = Store::new(Connection::open(&path).unwrap(), limits).unwrap();
+            assert_eq!(
+                store.local_session_effects(ENROLLMENT_BINDING).unwrap()[0].payload,
+                payload
+            );
+            assert_eq!(
+                store.pending_desktop_actions(ENROLLMENT_BINDING).unwrap()[0].payload,
+                payload
+            );
+            let batch = store
+                .desktop_inflight_batch(ENROLLMENT_BINDING, 50)
+                .unwrap();
+            store
+                .acknowledge_desktop_batch(ENROLLMENT_BINDING, &batch)
+                .unwrap();
+            assert!(store
+                .pending_desktop_actions(ENROLLMENT_BINDING)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                store
+                    .local_session_effects(ENROLLMENT_BINDING)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn session_replay_follows_wire_order_and_ambiguous_pull_retains_effects() {
+        let mut store = usage_store();
+        store.save_policy_snapshot(&ready_snapshot(100)).unwrap();
+        let payload = br#"{"type":"ADD_USED_TIME_V2","d":20,"t":50000,"i":[{"categoryId":"ABC123","tta":1000,"etts":0,"sdl":[[0,100,80000,20000],[0,1439,60000,30000]]}]}"#;
+        store
+            .commit_supplied_session_usage_delta(
+                ENROLLMENT_BINDING,
+                "ABC123",
+                20,
+                "ordered",
+                1000,
+                0,
+                payload,
+            )
+            .unwrap();
+        let projection = store
+            .projected_session_history(ENROLLMENT_BINDING, "ABC123")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            projection
+                .iter()
+                .map(|item| item.last_session_duration_ms)
+                .collect::<Vec<_>>(),
+            vec![1000, 2000]
+        );
+        let batch = store
+            .desktop_inflight_batch(ENROLLMENT_BINDING, 50)
+            .unwrap();
+        store
+            .acknowledge_desktop_batch(ENROLLMENT_BINDING, &batch)
+            .unwrap();
+        // Even a daily aggregate that includes the delta does not prove which
+        // action or device contributed the observed session history.
+        store
+            .save_policy_snapshot_after_receipt(&ready_snapshot(1100), 0)
+            .unwrap();
+        assert_eq!(
+            store
+                .local_session_effects(ENROLLMENT_BINDING)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.reconciliation_through(ENROLLMENT_BINDING).unwrap(),
+            Some(0)
+        );
+        let mut ambiguous = ready_snapshot(1100);
+        ambiguous.health = PolicyHealth::UnsupportedPolicy;
+        ambiguous.policy.categories[0].session_durations = projection;
+        assert!(store
+            .save_policy_snapshot_after_receipt(&ambiguous, 0)
+            .is_err());
+        assert_eq!(
+            store
+                .local_session_effects(ENROLLMENT_BINDING)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -2367,7 +2797,7 @@ mod tests {
                     .connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
-                12
+                14
             );
             assert_eq!(
                 store

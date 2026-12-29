@@ -324,8 +324,14 @@ fn register(
     register_token: &str,
     device_name: &str,
 ) -> Result<ConnectionStatus, &'static str> {
-    register_with_policy_refresh(server, server_url, register_token, device_name)
-        .map(|outcome| outcome.status)
+    let outcome = register_with_policy_refresh(server, server_url, register_token, device_name)?;
+    if !outcome.pull_succeeded {
+        return Err(outcome.pull_error.map_or(
+            "The device is registered, but its policy and server time are not available yet. Use Sync status to retry.",
+            |error| error.message(),
+        ));
+    }
+    Ok(outcome.status)
 }
 
 struct PolicyRefreshOutcome {
@@ -365,6 +371,7 @@ fn register_with_policy_refresh(
     let sync_result = sync_with_durable_requests(&mut connection, &transport, &store);
     let trusted_clock_available = connection.trusted_clock().is_some();
     let pull_succeeded = policy_pull_usable(sync_result.is_ok(), trusted_clock_available);
+    let pull_error = sync_result.as_ref().err().copied();
     match sync_result {
         Ok(_) if !trusted_clock_available => invalidate_policy_snapshot(store, &binding)?,
         Ok(snapshot) => persist_policy_snapshot(
@@ -386,7 +393,7 @@ fn register_with_policy_refresh(
     Ok(PolicyRefreshOutcome {
         status: connection.status(),
         pull_succeeded,
-        pull_error: None,
+        pull_error,
         transient_network_failure: false,
         capability_error: None,
     })
