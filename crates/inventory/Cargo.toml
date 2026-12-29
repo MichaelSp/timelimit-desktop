@@ -6,4 +6,4 @@ publish = false
 
 [dependencies]
 aes-gcm = "0.11.0"
-getrandom = "0.2.17"
+getrandom = "0.4.0"

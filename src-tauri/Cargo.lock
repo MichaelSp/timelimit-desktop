@@ -3785,7 +3785,7 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "dirs",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "iana-time-zone",
  "keyring",
  "libc",
@@ -3815,7 +3815,7 @@ name = "timelimit-inventory"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
 ]
 
 [[package]]

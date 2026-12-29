@@ -22,7 +22,7 @@ timelimit-protocol = { path = "../crates/protocol" }
 timelimit-inventory = { path = "../crates/inventory" }
 timelimit-keyexchange = { path = "../crates/keyexchange" }
 timelimit-accounting = { path = "../crates/accounting" }
-getrandom = "0.2.17"
+getrandom = "0.4.0"
 zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
