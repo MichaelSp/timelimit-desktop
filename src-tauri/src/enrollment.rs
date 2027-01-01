@@ -53,7 +53,7 @@ impl ObservedAppStorage for KeyringObservedAppStorage {
                     || apps.len() > timelimit_protocol::MAX_DESKTOP_INVENTORY_APPS
                     || apps.iter().any(|app| !app.valid())
                     || apps.iter().any(|app| {
-                        timelimit_protocol::canonical_macos_inventory_id(&app.canonical_id)
+                        timelimit_protocol::canonical_desktop_inventory_id(&app.canonical_id)
                             .as_deref()
                             != Some(app.canonical_id.as_str())
                     })
@@ -114,8 +114,9 @@ pub(crate) fn record_observed_app(
     if binding.len() != 64 || !binding.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(RecordObservedAppError::InvalidOrOverLimit);
     }
-    let canonical_id = timelimit_protocol::canonical_macos_inventory_id(&observation.canonical_id)
-        .ok_or(RecordObservedAppError::InvalidOrOverLimit)?;
+    let canonical_id =
+        timelimit_protocol::canonical_desktop_inventory_id(&observation.canonical_id)
+            .ok_or(RecordObservedAppError::InvalidOrOverLimit)?;
     let observation = ObservedDesktopApp {
         canonical_id,
         display_name: observation.display_name,
@@ -196,6 +197,17 @@ mod observed_app_tests {
             canonical_id: id.into(),
             display_name: id.into(),
         }
+    }
+
+    #[test]
+    fn windows_inventory_keeps_its_platform_and_rejects_paths() {
+        let storage = MemoryStorage::default();
+        let binding = "a".repeat(64);
+        let apps = record_observed_app(&storage, &binding, observation("win:Editor.EXE")).unwrap();
+        assert_eq!(apps[0].canonical_id, "win:editor.exe");
+        assert!(
+            record_observed_app(&storage, &binding, observation(r"win:C:\editor.exe")).is_err()
+        );
     }
 
     #[test]

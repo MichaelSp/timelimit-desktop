@@ -881,6 +881,16 @@ pub fn canonical_windows_inventory_id(value: &str) -> Option<String> {
     canonical_windows_app_id(value).map(|app| format!("win:{app}"))
 }
 
+/// Windows producers must explicitly tag executable names. Untagged IDs
+/// retain the legacy AppKit interpretation, including bundles ending in .exe.
+pub fn canonical_desktop_inventory_id(value: &str) -> Option<String> {
+    if value.starts_with("win:") {
+        canonical_windows_inventory_id(value)
+    } else {
+        canonical_macos_inventory_id(value)
+    }
+}
+
 /// Apply a complete server `categoryApp` snapshot to an already validated
 /// device-scoped policy. Non-Windows packages are ignored; malformed reserved
 /// Windows packages fail the entire update. An empty list removes assignments.
@@ -1865,7 +1875,7 @@ impl<S: EnrollmentStorage> Connection<S> {
             .into_iter()
             .map(|observation| {
                 Ok(ObservedDesktopApp {
-                    canonical_id: canonical_macos_inventory_id(&observation.canonical_id)
+                    canonical_id: canonical_desktop_inventory_id(&observation.canonical_id)
                         .ok_or(Error::InvalidInput)?,
                     display_name: observation.display_name,
                 })
@@ -3535,10 +3545,15 @@ mod tests {
                 canonical_id: "mac:com.example.Browser".into(),
                 display_name: "Browser".into(),
             },
+            ObservedDesktopApp {
+                canonical_id: "win:Study.EXE".into(),
+                display_name: "Study".into(),
+            },
         ];
         let newer = vec![
             observed[0].clone(),
             observed[1].clone(),
+            observed[2].clone(),
             ObservedDesktopApp {
                 canonical_id: "mac:com.example.Notes".into(),
                 display_name: "Notes".into(),
@@ -3581,7 +3596,8 @@ mod tests {
             serde_json::from_slice::<Value>(&plaintext).unwrap()["apps"],
             json!([
                 {"id": "mac:com.example.editor", "displayName": "Editor"},
-                {"id": "mac:com.example.browser", "displayName": "Browser"}
+                {"id": "mac:com.example.browser", "displayName": "Browser"},
+                {"id": "win:study.exe", "displayName": "Study"}
             ])
         );
         connection
