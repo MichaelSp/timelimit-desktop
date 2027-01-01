@@ -1,4 +1,7 @@
 //! Per-user background worker. The GUI never opens storage or starts the runtime.
+#[cfg(test)]
+#[path = "windows_worker/tests.rs"]
+mod ipc_tests;
 use super::*;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
@@ -6,6 +9,7 @@ use serde_json::Value;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Instant,
@@ -201,7 +205,7 @@ fn serve(
     .map_err(str::to_owned);
     write_frame(&mut stream, &result)
 }
-fn run(directory: PathBuf) -> Result<(), &'static str> {
+fn run(directory: PathBuf, supervised: bool) -> Result<(), &'static str> {
     std::fs::create_dir_all(&directory).map_err(|_| UNAVAILABLE)?;
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -210,10 +214,17 @@ fn run(directory: PathBuf) -> Result<(), &'static str> {
         .truncate(false)
         .open(directory.join("worker.lock"))
         .map_err(|_| UNAVAILABLE)?;
-    match lock.try_lock() {
-        Ok(()) => (),
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-        Err(_) => return Err(UNAVAILABLE),
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            // A scheduled instance waits for a standalone owner to exit, so
+            // Task Scheduler will supervise the next owner after a crash.
+            Err(std::fs::TryLockError::WouldBlock) if supervised => {
+                thread::sleep(Duration::from_secs(1))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(_) => return Err(UNAVAILABLE),
+        }
     }
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| UNAVAILABLE)?;
     let mut secret = [0; 32];
@@ -243,12 +254,14 @@ fn run(directory: PathBuf) -> Result<(), &'static str> {
 pub(super) fn command() -> Option<Result<(), &'static str>> {
     let mut args = std::env::args_os();
     args.next();
-    if args.next()?.to_str()? != "--windows-background-worker" {
-        return None;
-    }
+    let supervised = match args.next()?.to_str()? {
+        "--windows-background-worker" => false,
+        "--windows-supervised-worker" => true,
+        _ => return None,
+    };
     Some(match (args.next(), args.next()) {
         (Some(path), None) if expected_directory().as_deref() == Some(Path::new(&path)) => {
-            run(PathBuf::from(path))
+            run(PathBuf::from(path), supervised)
         }
         _ => Err(UNAVAILABLE),
     })
@@ -256,7 +269,7 @@ pub(super) fn command() -> Option<Result<(), &'static str>> {
 fn expected_directory() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("io.timelimit.desktop.observe"))
 }
-fn launch(directory: &Path) -> Result<(), &'static str> {
+fn launch_standalone(directory: &Path) -> Result<(), &'static str> {
     let executable = std::env::current_exe().map_err(|_| UNAVAILABLE)?;
     Command::new(executable)
         .arg("--windows-background-worker")
@@ -269,6 +282,59 @@ fn launch(directory: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
+// The fixed script discovers only this account's task. No user-controlled text
+// is interpolated into the command line. 2 means absent; errors never fall
+// back to an unsupervised process when a task may already be installed.
+fn start_scheduled_task() -> Result<bool, &'static str> {
+    const SCRIPT: &str = r#"$ErrorActionPreference='Stop'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $name='TimeLimit Desktop Worker '+$sid; $tasks=@(Get-ScheduledTask -TaskPath '\' | Where-Object { $_.TaskName -eq $name }); if ($tasks.Count -eq 0) { exit 2 }; if ($tasks[0].State -ne 'Running') { Start-ScheduledTask -TaskPath '\' -TaskName $name }; exit 0"#;
+    let powershell = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or(UNAVAILABLE)?
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let mut child = Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| UNAVAILABLE)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().map_err(|_| UNAVAILABLE)? {
+            return match status.code() {
+                Some(0) => Ok(true),
+                Some(2) => Ok(false),
+                _ => Err(UNAVAILABLE),
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(UNAVAILABLE);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn choose_launch<S, F>(scheduled: S, standalone: F) -> Result<(), &'static str>
+where
+    S: FnOnce() -> Result<bool, &'static str>,
+    F: FnOnce() -> Result<(), &'static str>,
+{
+    if scheduled()? {
+        Ok(())
+    } else {
+        standalone()
+    }
+}
+
+fn launch(directory: &Path) -> Result<(), &'static str> {
+    choose_launch(start_scheduled_task, || launch_standalone(directory))
+}
 fn await_ready(directory: &Path) -> Result<(), &'static str> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
@@ -402,6 +468,44 @@ pub(super) async fn sync_server_status(c: State<'_, Client>) -> Result<Value, &'
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scheduled_start_is_preferred_and_errors_do_not_start_an_unsupervised_owner() {
+        use std::cell::Cell;
+        let fallback_calls = Cell::new(0);
+        assert_eq!(
+            choose_launch(
+                || Ok(true),
+                || {
+                    fallback_calls.set(fallback_calls.get() + 1);
+                    Ok(())
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(fallback_calls.get(), 0);
+        assert_eq!(
+            choose_launch(
+                || Ok(false),
+                || {
+                    fallback_calls.set(fallback_calls.get() + 1);
+                    Ok(())
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(fallback_calls.get(), 1);
+        assert_eq!(
+            choose_launch(
+                || Err(UNAVAILABLE),
+                || {
+                    fallback_calls.set(fallback_calls.get() + 1);
+                    Ok(())
+                }
+            ),
+            Err(UNAVAILABLE)
+        );
+        assert_eq!(fallback_calls.get(), 1);
+    }
     #[test]
     fn authenticated_round_trip_returns_only_coarse_observation() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
