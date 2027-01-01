@@ -1,0 +1,526 @@
+//! Per-user background worker. The GUI never opens storage or starts the runtime.
+use super::*;
+use ring::hmac;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Instant,
+};
+
+const UNAVAILABLE: &str = "Background service unavailable.";
+const MAX_FRAME: usize = 1024 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "command")]
+enum Request {
+    Status,
+    Foreground,
+    Connection,
+    CategoryDashboard,
+    Register {
+        server_url: String,
+        register_token: String,
+        device_name: String,
+    },
+    Sync,
+}
+#[derive(Serialize, Deserialize)]
+struct Endpoint {
+    port: u16,
+    secret: [u8; 32],
+}
+pub(super) struct Client {
+    directory: PathBuf,
+    recovery: Arc<Mutex<()>>,
+}
+fn proof(secret: &[u8; 32], nonce: &[u8; 32], label: &[u8]) -> hmac::Tag {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    let mut context = hmac::Context::with_key(&key);
+    context.update(label);
+    context.update(nonce);
+    context.sign()
+}
+
+fn verify(
+    secret: &[u8; 32],
+    nonce: &[u8; 32],
+    label: &[u8],
+    answer: &[u8],
+) -> Result<(), &'static str> {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    hmac::verify(&key, &[label, &nonce[..]].concat(), answer).map_err(|_| UNAVAILABLE)
+}
+
+fn read_until(
+    stream: &mut TcpStream,
+    mut buffer: &mut [u8],
+    deadline: Instant,
+) -> Result<(), &'static str> {
+    while !buffer.is_empty() {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(UNAVAILABLE)?;
+        if remaining.is_zero() {
+            return Err(UNAVAILABLE);
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|_| UNAVAILABLE)?;
+        let n = stream.read(buffer).map_err(|_| UNAVAILABLE)?;
+        if n == 0 {
+            return Err(UNAVAILABLE);
+        }
+        buffer = &mut buffer[n..];
+    }
+    Ok(())
+}
+fn read_frame<T: for<'a> Deserialize<'a>>(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<T, &'static str> {
+    let mut size = [0; 4];
+    read_until(stream, &mut size, deadline)?;
+    let size = u32::from_be_bytes(size) as usize;
+    if size > MAX_FRAME {
+        return Err(UNAVAILABLE);
+    }
+    let mut data = vec![0; size];
+    read_until(stream, &mut data, deadline)?;
+    serde_json::from_slice(&data).map_err(|_| UNAVAILABLE)
+}
+fn write_frame<T: Serialize>(stream: &mut TcpStream, value: &T) -> Result<(), &'static str> {
+    let data = serde_json::to_vec(value).map_err(|_| UNAVAILABLE)?;
+    if data.len() > MAX_FRAME {
+        return Err(UNAVAILABLE);
+    }
+    stream
+        .write_all(&(data.len() as u32).to_be_bytes())
+        .and_then(|_| stream.write_all(&data))
+        .map_err(|_| UNAVAILABLE)
+}
+fn call(directory: &Path, request: &Request, timeout: Duration) -> Result<Value, &'static str> {
+    let deadline = Instant::now() + timeout;
+    let mut data = Vec::new();
+    std::fs::File::open(directory.join("worker-endpoint.json"))
+        .map_err(|_| UNAVAILABLE)?
+        .take(1025)
+        .read_to_end(&mut data)
+        .map_err(|_| UNAVAILABLE)?;
+    if data.len() > 1024 {
+        return Err(UNAVAILABLE);
+    }
+    let endpoint: Endpoint = serde_json::from_slice(&data).map_err(|_| UNAVAILABLE)?;
+    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], endpoint.port).into(), timeout)
+        .map_err(|_| UNAVAILABLE)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|_| UNAVAILABLE)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|_| UNAVAILABLE)?;
+    let mut nonce = [0; 32];
+    getrandom::getrandom(&mut nonce).map_err(|_| UNAVAILABLE)?;
+    stream.write_all(&nonce).map_err(|_| UNAVAILABLE)?;
+    let mut answer = [0u8; 32];
+    read_until(&mut stream, &mut answer, deadline)?;
+    verify(&endpoint.secret, &nonce, b"server", &answer)?;
+    let mut challenge = [0; 32];
+    read_until(&mut stream, &mut challenge, deadline)?;
+    stream
+        .write_all(proof(&endpoint.secret, &challenge, b"client").as_ref())
+        .map_err(|_| UNAVAILABLE)?;
+    write_frame(&mut stream, request)?;
+    let result: Result<Value, String> = read_frame(&mut stream, deadline)?;
+    result.map_err(|message| match request {
+        Request::Connection if message == UNAVAILABLE => "Server operation in progress or unavailable.",
+        Request::Register { .. } => "Registration could not be confirmed. Check Android for an existing device before retrying.",
+        _ => "Background operation failed.",
+    })
+}
+fn serve(
+    mut stream: TcpStream,
+    secret: &[u8; 32],
+    server: &ServerState,
+    store: &LocalStoreState,
+    observer: &ForegroundObserverState,
+) -> Result<(), &'static str> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|_| UNAVAILABLE)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(60)))
+        .map_err(|_| UNAVAILABLE)?;
+    let mut nonce = [0; 32];
+    stream.read_exact(&mut nonce).map_err(|_| UNAVAILABLE)?;
+    stream
+        .write_all(proof(secret, &nonce, b"server").as_ref())
+        .map_err(|_| UNAVAILABLE)?;
+    let mut challenge = [0; 32];
+    getrandom::getrandom(&mut challenge).map_err(|_| UNAVAILABLE)?;
+    stream.write_all(&challenge).map_err(|_| UNAVAILABLE)?;
+    let mut answer = [0; 32];
+    stream.read_exact(&mut answer).map_err(|_| UNAVAILABLE)?;
+    verify(secret, &challenge, b"client", &answer)?;
+    let request: Request = read_frame(&mut stream, Instant::now() + Duration::from_secs(2))?;
+    let result: Result<Value, String> = (|| -> Result<Value, &'static str> {
+        Ok(match request {
+            Request::Status => {
+                serde_json::to_value(local_status(store)).map_err(|_| UNAVAILABLE)?
+            }
+            Request::Foreground => {
+                serde_json::to_value(observer.coarse_status()).map_err(|_| UNAVAILABLE)?
+            }
+            Request::Connection => serde_json::to_value(
+                server
+                    .connection
+                    .try_lock()
+                    .map_err(|_| UNAVAILABLE)?
+                    .status(),
+            )
+            .map_err(|_| UNAVAILABLE)?,
+            Request::CategoryDashboard => category_dashboard(server, store)?,
+            Request::Register {
+                server_url,
+                register_token,
+                device_name,
+            } => serde_json::to_value(register(
+                server,
+                &server_url,
+                &register_token,
+                &device_name,
+            )?)
+            .map_err(|_| UNAVAILABLE)?,
+            Request::Sync => serde_json::to_value(sync(server)?).map_err(|_| UNAVAILABLE)?,
+        })
+    })()
+    .map_err(str::to_owned);
+    write_frame(&mut stream, &result)
+}
+fn run(directory: PathBuf) -> Result<(), &'static str> {
+    std::fs::create_dir_all(&directory).map_err(|_| UNAVAILABLE)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("worker.lock"))
+        .map_err(|_| UNAVAILABLE)?;
+    match lock.try_lock() {
+        Ok(()) => (),
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(_) => return Err(UNAVAILABLE),
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| UNAVAILABLE)?;
+    let mut secret = [0; 32];
+    getrandom::getrandom(&mut secret).map_err(|_| UNAVAILABLE)?;
+    let endpoint = Endpoint {
+        port: listener.local_addr().map_err(|_| UNAVAILABLE)?.port(),
+        secret,
+    };
+    let endpoint_path = directory.join("worker-endpoint.json");
+    std::fs::write(
+        &endpoint_path,
+        serde_json::to_vec(&endpoint).map_err(|_| UNAVAILABLE)?,
+    )
+    .map_err(|_| UNAVAILABLE)?;
+    let store = initialize_local_store_at(Some(&directory));
+    let server = initialize_server_state_at(Some(&directory), Arc::clone(&store.store));
+    let observer = ForegroundObserverState::new();
+    start_foreground_observer(&observer, &server);
+    start_background_sync(&server);
+    for incoming in listener.incoming() {
+        if let Ok(stream) = incoming {
+            let _ = serve(stream, &secret, &server, &store, &observer);
+        }
+    }
+    Ok(())
+}
+pub(super) fn command() -> Option<Result<(), &'static str>> {
+    let mut args = std::env::args_os();
+    args.next();
+    if args.next()?.to_str()? != "--windows-background-worker" {
+        return None;
+    }
+    Some(match (args.next(), args.next()) {
+        (Some(path), None) if expected_directory().as_deref() == Some(Path::new(&path)) => {
+            run(PathBuf::from(path))
+        }
+        _ => Err(UNAVAILABLE),
+    })
+}
+fn expected_directory() -> Option<PathBuf> {
+    Some(dirs::data_dir()?.join("io.timelimit.desktop.observe"))
+}
+fn launch(directory: &Path) -> Result<(), &'static str> {
+    let executable = std::env::current_exe().map_err(|_| UNAVAILABLE)?;
+    Command::new(executable)
+        .arg("--windows-background-worker")
+        .arg(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| UNAVAILABLE)?;
+    Ok(())
+}
+
+fn await_ready(directory: &Path) -> Result<(), &'static str> {
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(UNAVAILABLE)?;
+        if remaining.is_zero() {
+            return Err(UNAVAILABLE);
+        }
+        if call(
+            directory,
+            &Request::Foreground,
+            remaining.min(PROBE_TIMEOUT),
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+fn read_only(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Status | Request::Foreground | Request::Connection | Request::CategoryDashboard
+    )
+}
+
+// Only transport failures trigger recovery. Never replay a mutating request,
+// whose response may have been lost after the worker completed the operation.
+fn call_with_recovery<F, R>(
+    request: &Request,
+    mut call_request: F,
+    recover: R,
+) -> Result<Value, &'static str>
+where
+    F: FnMut() -> Result<Value, &'static str>,
+    R: FnOnce() -> Result<(), &'static str>,
+{
+    match call_request() {
+        Err(UNAVAILABLE) if read_only(request) => {
+            recover()?;
+            call_request()
+        }
+        result => result,
+    }
+}
+
+pub(super) fn setup(app: &tauri::App) -> Result<(), &'static str> {
+    let directory = app.path().app_data_dir().map_err(|_| UNAVAILABLE)?;
+    if expected_directory().as_deref() != Some(directory.as_path()) {
+        return Err(UNAVAILABLE);
+    }
+    // Keep the GUI available if the worker cannot start; a later read retries.
+    if launch(&directory).is_ok() {
+        let _ = await_ready(&directory);
+    }
+    app.manage(Client {
+        directory,
+        recovery: Arc::new(Mutex::new(())),
+    });
+    Ok(())
+}
+async fn invoke(client: State<'_, Client>, request: Request) -> Result<Value, &'static str> {
+    let directory = client.directory.clone();
+    let recovery = Arc::clone(&client.recovery);
+    tauri::async_runtime::spawn_blocking(move || {
+        let timeout = if read_only(&request) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(60)
+        };
+        call_with_recovery(
+            &request,
+            || call(&directory, &request, timeout),
+            || {
+                let _guard = recovery.try_lock().map_err(|_| UNAVAILABLE)?;
+                // Another caller may have already restored the worker.
+                if call(&directory, &Request::Foreground, PROBE_TIMEOUT).is_err() {
+                    launch(&directory)?;
+                    await_ready(&directory)?;
+                }
+                Ok(())
+            },
+        )
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+}
+#[tauri::command]
+pub(super) async fn get_status(c: State<'_, Client>) -> Result<Value, &'static str> {
+    invoke(c, Request::Status).await
+}
+#[tauri::command]
+pub(super) async fn get_foreground_app(c: State<'_, Client>) -> Result<Value, &'static str> {
+    invoke(c, Request::Foreground).await
+}
+#[tauri::command]
+pub(super) async fn get_connection_status(c: State<'_, Client>) -> Result<Value, &'static str> {
+    invoke(c, Request::Connection).await
+}
+#[tauri::command]
+pub(super) async fn get_category_dashboard(c: State<'_, Client>) -> Result<Value, &'static str> {
+    invoke(c, Request::CategoryDashboard).await
+}
+#[tauri::command]
+pub(super) async fn register_device(
+    c: State<'_, Client>,
+    server_url: String,
+    register_token: String,
+    device_name: String,
+) -> Result<Value, &'static str> {
+    invoke(
+        c,
+        Request::Register {
+            server_url,
+            register_token,
+            device_name,
+        },
+    )
+    .await
+}
+#[tauri::command]
+pub(super) async fn sync_server_status(c: State<'_, Client>) -> Result<Value, &'static str> {
+    invoke(c, Request::Sync).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn authenticated_round_trip_returns_only_coarse_observation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = Endpoint {
+            port: listener.local_addr().unwrap().port(),
+            secret: [3; 32],
+        };
+        let directory =
+            std::env::temp_dir().join(format!("tl-ipc-{}-{}", std::process::id(), endpoint.port));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("worker-endpoint.json");
+        std::fs::write(&path, serde_json::to_vec(&endpoint).unwrap()).unwrap();
+        let worker = thread::spawn(move || {
+            let store = LocalStoreState::new(None);
+            let server = initialize_server_state_at(None, Arc::clone(&store.store));
+            let observer = ForegroundObserverState::new();
+            *observer.current.lock().unwrap() = NativeForegroundAppObservation::unavailable();
+            serve(
+                listener.accept().unwrap().0,
+                &endpoint.secret,
+                &server,
+                &store,
+                &observer,
+            )
+        });
+        let result = call(&directory, &Request::Foreground, Duration::from_secs(2));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+        assert_eq!(result.unwrap(), serde_json::json!({"state":"unavailable"}));
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn authentication_is_bound_to_role_nonce_and_secret() {
+        let tag = proof(&[1; 32], &[2; 32], b"server");
+        assert!(verify(&[1; 32], &[2; 32], b"server", tag.as_ref()).is_ok());
+        assert!(verify(&[1; 32], &[2; 32], b"client", tag.as_ref()).is_err());
+        assert!(verify(&[1; 32], &[3; 32], b"server", tag.as_ref()).is_err());
+        assert!(verify(&[0; 32], &[2; 32], b"server", tag.as_ref()).is_err());
+    }
+    #[test]
+    fn recovery_only_replays_read_only_transport_failures() {
+        use std::cell::Cell;
+        let attempts = Cell::new(0);
+        let recoveries = Cell::new(0);
+        let result = call_with_recovery(
+            &Request::Status,
+            || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    Err(UNAVAILABLE)
+                } else {
+                    Ok(Value::Null)
+                }
+            },
+            || {
+                recoveries.set(recoveries.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap(), Value::Null);
+        assert_eq!((attempts.get(), recoveries.get()), (2, 1));
+        for request in [
+            Request::Sync,
+            Request::Register {
+                server_url: String::new(),
+                register_token: String::new(),
+                device_name: String::new(),
+            },
+        ] {
+            attempts.set(0);
+            let result = call_with_recovery(
+                &request,
+                || {
+                    attempts.set(attempts.get() + 1);
+                    Err(UNAVAILABLE)
+                },
+                || panic!("must not recover a mutating request"),
+            );
+            assert_eq!(result, Err(UNAVAILABLE));
+            assert_eq!(attempts.get(), 1);
+        }
+        attempts.set(0);
+        let result = call_with_recovery(
+            &Request::Status,
+            || {
+                attempts.set(attempts.get() + 1);
+                Err("Background operation failed.")
+            },
+            || panic!("must not recover an application error"),
+        );
+        assert_eq!(result, Err("Background operation failed."));
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn readiness_probe_times_out_against_stalled_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = Endpoint {
+            port: listener.local_addr().unwrap().port(),
+            secret: [7; 32],
+        };
+        let directory =
+            std::env::temp_dir().join(format!("tl-stall-{}-{}", std::process::id(), endpoint.port));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(
+            directory.join("worker-endpoint.json"),
+            serde_json::to_vec(&endpoint).unwrap(),
+        )
+        .unwrap();
+        let worker = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(600));
+        });
+        let start = Instant::now();
+        assert!(call(&directory, &Request::Foreground, Duration::from_millis(100)).is_err());
+        assert!(start.elapsed() < Duration::from_millis(500));
+        worker.join().unwrap();
+        std::fs::remove_file(directory.join("worker-endpoint.json")).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+}
