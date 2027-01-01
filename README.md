@@ -1,7 +1,7 @@
 # TimeLimit Desktop
 
 TimeLimit Desktop is an experimental Tauri 2 application with a macOS background
-helper and an observe-only Windows shell. The macOS app supports parent-code
+helper and an experimental [Windows worker](#windows-development-setup). The macOS app supports parent-code
 enrollment, protected credential storage, bounded policy pulls, trusted-time
 checks, encrypted desktop inventory transport, and a same-user helper that
 survives closing the window. The Android parent can decrypt and manage typed
@@ -11,7 +11,7 @@ This is not an MVP release. The local window shows per-category used and remaini
 eligibility stays closed because the public-API lock state is unknown. Policy-
 triggered process termination is not wired: current process-signature evidence
 cannot safely exclude same-PID `exec` races or bind identity to termination.
-Thus the runtime does not currently account usage, issue production warnings,
+Thus the macOS runtime does not currently account usage, issue production warnings,
 or enforce limits. The [full product scope](docs/product-scope.md) defines the
 release requirements and acceptance gates; [the MVP inventory](docs/mvp-scope.md)
 records the experimental implementation and its gaps.
@@ -30,6 +30,49 @@ The macOS helper runs with the logged-in user's permissions; it is not a
 tamper-resistant service. The direct-install `.app` is unsigned and
 notarization, production installers, automatic updates, and native-platform
 integration validation remain release work.
+
+## Windows development setup
+
+Use an isolated Windows 11 x64 test account and a compatible test server and
+Android parent. This is **not a qualified parental-control release**. Launching
+the tray starts a separate worker for this user; quitting the tray leaves it
+running. The worker can terminate approved foreground apps and lose unsaved
+work. It is not the LocalSystem service in [windows-service](windows-service/README.md).
+The user can stop it or modify its per-user state. Local authenticated loopback
+IPC relies on the user's private roaming app-data directory. Do not use shared
+profiles or multiple sessions of the same account.
+
+1. Build the UI and native app as below. From the managed account, optionally
+   register login startup with
+   `./scripts/windows-worker-install.ps1 -ExecutablePath 'C:\path\to\timelimit-desktop.exe'`.
+   The scheduled task restarts a failed task instance, not a worker launched
+   directly by the tray. Launch the app and enroll with an Android-issued code.
+2. In elevated 64-bit PowerShell, an administrator must approve each managed
+   application, for example
+   `./scripts/windows-approve-app.ps1 -Account 'PC\Child' -ExecutablePath 'C:\Program Files\Example\study.exe'`.
+   Only use trusted, administrator-maintained installations. The script checks
+   file and directory permissions through Program Files and rejects reparse
+   points. Approval pins the account SID, exact path and SHA-256 in HKLM.
+   One build per executable name per account is supported. Relaunch the app
+   after approval. Revoke before changing installation permissions or updating
+   the binary; approve the new build separately. This local opt-in is not
+   Android signer approval or proof against privileged image replacement.
+3. Use the approved app in the foreground. On successful background sync, the
+   worker attempts to publish its encrypted name and Windows ID. Assign it in
+   Android and use **Refresh** or wait for polling. Check the warning at one
+   minute or less, then foreground the app again after dismissing the dialog.
+   Test tray exit with [the disposable smoke harness](scripts/windows-enrollment-sync-smoke.ps1).
+   Unapproved or unassigned apps are not controlled. Parent health reporting,
+   compatibility preflight and the real cross-repository journey remain unverified.
+4. To remove an approval repeat step 2 with `-Revoke`. Run
+   `./scripts/windows-worker-remove.ps1` as the managed user to remove login
+   startup. Quit the tray and sign out to stop any remaining worker. Removing
+   startup does not remove enrollment. Before deleting local data, reconcile
+   usage; unsent changes will be lost. Remove the device in the parent app.
+   With the worker stopped, remove only this test account's TimeLimit entries
+   in Windows Credential Manager (services `io.timelimit.desktop` and
+   `io.timelimit.desktop.inventory`) and its
+   `%APPDATA%\io.timelimit.desktop.observe` directory. Server retention is separate.
 
 ## Development
 

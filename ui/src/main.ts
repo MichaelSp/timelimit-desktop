@@ -9,9 +9,6 @@ interface CategoryDashboard {
 
 interface ConnectionStatus {
   registered: boolean;
-  serverUrl: string | null;
-  lastSyncUnixSeconds: number | null;
-  lastError: string | null;
   credentialStorage: "ready" | "unavailable";
 }
 
@@ -23,10 +20,7 @@ declare global {
 
 const setup = document.getElementById("setup") as HTMLFormElement;
 const setupFields = document.getElementById("setup-fields") as HTMLFieldSetElement;
-const connected = document.getElementById("connected") as HTMLElement;
-const details = document.getElementById("connection-details") as HTMLElement;
 const message = document.getElementById("connection-message") as HTMLElement;
-const syncButton = document.getElementById("sync") as HTMLButtonElement;
 
 function showMessage(text: string, kind: "success" | "error" | "info"): void {
   message.textContent = text;
@@ -79,18 +73,24 @@ async function loadCategories(): Promise<void> {
   } finally { refreshButton.disabled = false; }
 }
 
-refreshButton.addEventListener("click", () => void loadCategories());
+refreshButton.addEventListener("click", async () => {
+  if (!window.__TAURI__) return;
+  refreshButton.disabled = true;
+  try {
+    showStatus(await window.__TAURI__.core.invoke<ConnectionStatus>("sync_server_status"));
+  } catch {
+    // A cached dashboard is usable only if the native policy and clock allow it.
+    try { showStatus(await refreshStatus()); }
+    catch { await loadCategories(); }
+  } finally { refreshButton.disabled = false; }
+});
 
 function showStatus(status: ConnectionStatus): void {
   setup.hidden = status.registered;
-  connected.hidden = !status.registered;
   dashboard.hidden = !status.registered;
   if (status.registered) {
     void loadCategories();
-    details.textContent = `Server: ${status.serverUrl ?? "unknown"}. ${status.lastSyncUnixSeconds === null ? "No successful sync recorded yet." : `Last successful sync: ${new Date(status.lastSyncUnixSeconds * 1000).toLocaleString()}.`}`;
-    if (status.lastError) showMessage(`Device registered, but synchronization reported: ${status.lastError}`, "error");
-    else if (status.lastSyncUnixSeconds === null) showMessage("Device registered. Synchronization has not yet been confirmed.", "info");
-    else showMessage("Device registered. A server sync has succeeded; rule enforcement is not confirmed by this status.", "success");
+    message.textContent = "";
   } else if (status.credentialStorage === "unavailable") {
     showMessage("Local credential storage is unavailable. The device may have been added on the server, but its connection could not be restored.", "error");
   } else {
@@ -139,22 +139,12 @@ setup.addEventListener("submit", async event => {
     try {
       const status = await refreshStatus();
       showStatus(status);
-      if (status.registered) showMessage(`Device registered, but setup did not finish: ${reason} Use Sync status to retry.`, "error");
+      if (status.registered) showMessage(`Device registered, but setup did not finish: ${reason} Use Refresh to retry.`, "error");
       else showMessage(`Could not confirm registration: ${reason} The code may have been consumed; check the parent app before trying another code.`, "error");
     } catch {
       showMessage(`Could not confirm registration: ${reason} Check the parent app before retrying; the code may have been consumed.`, "error");
     }
   } finally { setupFields.disabled = false; }
-});
-
-syncButton.addEventListener("click", async () => {
-  syncButton.disabled = true;
-  showMessage("Syncing device…", "info");
-  try {
-    if (!window.__TAURI__) throw new Error("Desktop connection is unavailable.");
-    showStatus(await window.__TAURI__.core.invoke<ConnectionStatus>("sync_server_status"));
-  } catch (error) { showMessage(`Sync failed: ${errorText(error)}`, "error"); }
-  finally { syncButton.disabled = false; }
 });
 
 void initialize();

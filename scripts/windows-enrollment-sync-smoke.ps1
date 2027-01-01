@@ -36,12 +36,22 @@ static class SmokeWindow {
     & $csc /nologo /target:winexe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$exe" $source
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Compiling disposable target failed.' }
     Write-Host "Disposable app ID: $name"
-    $child = Start-Process -FilePath $exe -PassThru
-    Write-Host "Target started (PID $($child.Id)). Foreground it briefly for discovery."
-    Write-Host 'Enroll using the desktop UI and verify a successful sync. Assign this exact Windows app ID to a blocked category in the parent UI, then sync again.'
+    $managed = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) "TimeLimitSmoke\$name"
+    Write-Host "In an isolated test VM, have an administrator copy $exe to $managed without preserving source ACLs."
+    Write-Host "Run windows-approve-app.ps1 for that managed path and account $([Security.Principal.WindowsIdentity]::GetCurrent().Name)."
+    Write-Host 'After testing revoke the approval and remove the managed copy as administrator.'
+    Write-Host 'Enroll using the desktop UI. The approved target must be observed before assigning it in the parent app.'
     Write-Host 'Use only an isolated test enrollment and parent-managed test policy.'
-    $answer = Read-Host 'Type READY once enrollment, assignment, and sync are complete (anything else cancels)'
+    $answer = Read-Host 'Type READY once enrollment and local approval are complete (anything else cancels)'
     if ($answer -cne 'READY') { Write-Host 'Cancelled.'; return }
+    if ((Get-FileHash -LiteralPath $managed).Hash -ne (Get-FileHash -LiteralPath $exe).Hash) {
+        throw 'Managed copy does not match the disposable target.'
+    }
+    $child = Start-Process -FilePath $managed -PassThru
+    Write-Host 'Foreground the target for several seconds. Wait for encrypted inventory in Android, assign it to a blocked category, then use Refresh and quit the tray.'
+    $answer = Read-Host 'Type READY after assignment and tray exit (anything else cancels)'
+    if ($answer -cne 'READY') { Write-Host 'Cancelled.'; return }
+    if ($child.HasExited) { throw 'Target already exited; repeat with the target backgrounded during assignment.' }
     Write-Host "Bring the target window to the foreground; waiting up to $TimeoutSeconds seconds."
     if (-not $child.WaitForExit($TimeoutSeconds * 1000)) { throw 'FAIL: timed out waiting for enforcement.' }
     if ($child.ExitCode -ne 1) { throw "FAIL: unexpected exit code $($child.ExitCode)." }
