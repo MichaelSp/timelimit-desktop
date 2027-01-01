@@ -35,6 +35,7 @@ use background::{
     sync_server_status,
 };
 #[cfg(target_os = "windows")]
+#[cfg(feature = "tray")]
 use windows_worker::{
     get_category_dashboard, get_connection_status, get_foreground_app, get_status, register_device,
     sync_server_status,
@@ -68,6 +69,7 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(feature = "tray")]
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
@@ -716,6 +718,7 @@ fn local_status(store: &LocalStoreState) -> LocalStatus {
 }
 
 #[cfg(not(target_os = "macos"))]
+#[cfg(feature = "tray")]
 fn initialize_local_store(app: &tauri::App) -> LocalStoreState {
     initialize_local_store_at(app.path().app_data_dir().ok().as_deref())
 }
@@ -731,6 +734,7 @@ fn initialize_local_store_at(directory: Option<&std::path::Path>) -> LocalStoreS
 }
 
 #[cfg(not(target_os = "macos"))]
+#[cfg(feature = "tray")]
 fn initialize_server_state(app: &tauri::App, store: Arc<Mutex<Option<Store>>>) -> ServerState {
     initialize_server_state_at(app.path().app_data_dir().ok().as_deref(), store)
 }
@@ -794,6 +798,7 @@ fn start_background_sync(server: &ServerState) {
         });
 }
 // Small monochrome T; no file access or external icon assets needed.
+#[cfg(feature = "tray")]
 fn tray_icon() -> Image<'static> {
     let mut rgba = vec![0; 16 * 16 * 4];
     for y in 2..14 {
@@ -806,6 +811,7 @@ fn tray_icon() -> Image<'static> {
     Image::new_owned(rgba, 16, 16)
 }
 
+#[cfg(feature = "tray")]
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![

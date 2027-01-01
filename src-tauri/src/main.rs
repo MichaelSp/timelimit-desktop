@@ -8,5 +8,6 @@ fn main() {
         }
         return;
     }
+    #[cfg(feature = "tray")]
     timelimit_desktop::run();
 }

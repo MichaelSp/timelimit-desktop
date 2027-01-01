@@ -38,6 +38,7 @@ struct Endpoint {
     port: u16,
     secret: [u8; 32],
 }
+#[cfg(feature = "tray")]
 pub(super) struct Client {
     directory: PathBuf,
     recovery: Arc<Mutex<()>>,
@@ -140,10 +141,30 @@ fn call(directory: &Path, request: &Request, timeout: Duration) -> Result<Value,
         .map_err(|_| UNAVAILABLE)?;
     write_frame(&mut stream, request)?;
     let result: Result<Value, String> = read_frame(&mut stream, deadline)?;
-    result.map_err(|message| match request {
+    result.map_err(|message| {
+        use timelimit_protocol::Error;
+        // Only surface known static messages, never arbitrary peer text.
+        for error in [Error::HttpStatus, Error::CredentialStorage, Error::InvalidResponse,
+            Error::NetworkFailure, Error::Transport, Error::AlreadyRegistered, Error::NotRegistered,
+            Error::DesktopSyncUnavailable, Error::InvalidInput, Error::InvalidUrl,
+            Error::ResponseTooLarge, Error::DuplicateUsageDelta] {
+            if message == error.message() { return error.message(); }
+        }
+        for reason in [
+            "Server operation in progress or unavailable.",
+            "Local policy storage unavailable.",
+            "Category dashboard unavailable.",
+            "Desktop capability registration failed.",
+            "Policy was synchronized, but desktop capability registration failed.",
+            "Server synchronization failed.",
+        ] {
+            if message == reason { return reason; }
+        }
+        match request {
         Request::Connection if message == UNAVAILABLE => "Server operation in progress or unavailable.",
         Request::Register { .. } => "Registration could not be confirmed. Check Android for an existing device before retrying.",
         _ => "Background operation failed.",
+        }
     })
 }
 fn serve(
@@ -254,7 +275,11 @@ fn run(directory: PathBuf, supervised: bool) -> Result<(), &'static str> {
 pub(super) fn command() -> Option<Result<(), &'static str>> {
     let mut args = std::env::args_os();
     args.next();
-    let supervised = match args.next()?.to_str()? {
+    let first = args.next()?;
+    if first == "--windows-test-client" {
+        return Some(test_client_command(args.collect()));
+    }
+    let supervised = match first.to_str()? {
         "--windows-background-worker" => false,
         "--windows-supervised-worker" => true,
         _ => return None,
@@ -265,6 +290,84 @@ pub(super) fn command() -> Option<Result<(), &'static str>> {
         }
         _ => Err(UNAVAILABLE),
     })
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TestRegistration {
+    server_url: String,
+    register_token: String,
+    device_name: String,
+}
+
+fn test_request(operation: &str, input: &[u8]) -> Result<Request, &'static str> {
+    match operation {
+        "status" => Ok(Request::Connection),
+        "sync" => Ok(Request::Sync),
+        "dashboard" => Ok(Request::CategoryDashboard),
+        "register" => {
+            let registration: TestRegistration =
+                serde_json::from_slice(input).map_err(|_| UNAVAILABLE)?;
+            Ok(Request::Register {
+                server_url: registration.server_url,
+                register_token: registration.register_token,
+                device_name: registration.device_name,
+            })
+        }
+        _ => Err(UNAVAILABLE),
+    }
+}
+
+// Explicit allowlists prevent credentials, server identifiers, and arbitrary
+// server text from being printed by the test client.
+fn test_redact(operation: &str, value: &Value) -> Value {
+    if operation == "dashboard" {
+        let categories: Vec<Value> = value.get("categories").and_then(Value::as_array).map(|items| items.iter().map(|item| serde_json::json!({
+            "usedMillis": item.get("used_millis").or_else(|| item.get("usedMillis")).and_then(Value::as_u64),
+            "remainingMillis": item.get("remaining_millis").or_else(|| item.get("remainingMillis")).and_then(Value::as_u64)
+        })).collect()).unwrap_or_default();
+        serde_json::json!({ "categories": categories })
+    } else {
+        serde_json::json!({
+            "registered": value.get("registered").and_then(Value::as_bool),
+            "apiLevel": value.get("apiLevel").and_then(Value::as_u64),
+            "lastSyncUnixSeconds": value.get("lastSyncUnixSeconds").and_then(Value::as_u64),
+            "credentialStorage": value.get("credentialStorage").and_then(Value::as_str).filter(|s| *s == "ready" || *s == "unavailable")
+        })
+    }
+}
+
+fn test_client_command(args: Vec<std::ffi::OsString>) -> Result<(), &'static str> {
+    let result = (|| -> Result<Value, &'static str> {
+        if args.len() != 1 {
+            return Err(UNAVAILABLE);
+        }
+        let operation = args[0].to_str().ok_or(UNAVAILABLE)?;
+        let mut input = zeroize::Zeroizing::new(Vec::new());
+        if operation == "register" {
+            std::io::stdin()
+                .take(65_537)
+                .read_to_end(&mut input)
+                .map_err(|_| UNAVAILABLE)?;
+            if input.len() > 65_536 {
+                return Err(UNAVAILABLE);
+            }
+        }
+        let request = test_request(operation, &input)?;
+        let directory = expected_directory().ok_or(UNAVAILABLE)?;
+        let result = call(&directory, &request, Duration::from_secs(60))?;
+        Ok(test_redact(operation, &result))
+    })();
+    let output = match &result {
+        Ok(value) => serde_json::json!({ "ok": true, "result": value }),
+        Err(reason) => serde_json::json!({ "ok": false, "error": reason }),
+    };
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &output).map_err(|_| UNAVAILABLE)?;
+    stdout
+        .write_all(b"\n")
+        .and_then(|_| stdout.flush())
+        .map_err(|_| UNAVAILABLE)?;
+    result.map(|_| ())
 }
 fn expected_directory() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("io.timelimit.desktop.observe"))
@@ -386,6 +489,7 @@ where
     }
 }
 
+#[cfg(feature = "tray")]
 pub(super) fn setup(app: &tauri::App) -> Result<(), &'static str> {
     let directory = app.path().app_data_dir().map_err(|_| UNAVAILABLE)?;
     if expected_directory().as_deref() != Some(directory.as_path()) {
@@ -401,6 +505,7 @@ pub(super) fn setup(app: &tauri::App) -> Result<(), &'static str> {
     });
     Ok(())
 }
+#[cfg(feature = "tray")]
 async fn invoke(client: State<'_, Client>, request: Request) -> Result<Value, &'static str> {
     let directory = client.directory.clone();
     let recovery = Arc::clone(&client.recovery);
@@ -427,22 +532,27 @@ async fn invoke(client: State<'_, Client>, request: Request) -> Result<Value, &'
     .await
     .map_err(|_| UNAVAILABLE)?
 }
+#[cfg(feature = "tray")]
 #[tauri::command]
 pub(super) async fn get_status(c: State<'_, Client>) -> Result<Value, &'static str> {
     invoke(c, Request::Status).await
 }
+#[cfg(feature = "tray")]
 #[tauri::command]
 pub(super) async fn get_foreground_app(c: State<'_, Client>) -> Result<Value, &'static str> {
     invoke(c, Request::Foreground).await
 }
+#[cfg(feature = "tray")]
 #[tauri::command]
 pub(super) async fn get_connection_status(c: State<'_, Client>) -> Result<Value, &'static str> {
     invoke(c, Request::Connection).await
 }
+#[cfg(feature = "tray")]
 #[tauri::command]
 pub(super) async fn get_category_dashboard(c: State<'_, Client>) -> Result<Value, &'static str> {
     invoke(c, Request::CategoryDashboard).await
 }
+#[cfg(feature = "tray")]
 #[tauri::command]
 pub(super) async fn register_device(
     c: State<'_, Client>,
@@ -460,6 +570,7 @@ pub(super) async fn register_device(
     )
     .await
 }
+#[cfg(feature = "tray")]
 #[tauri::command]
 pub(super) async fn sync_server_status(c: State<'_, Client>) -> Result<Value, &'static str> {
     invoke(c, Request::Sync).await
@@ -468,6 +579,29 @@ pub(super) async fn sync_server_status(c: State<'_, Client>) -> Result<Value, &'
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_cli_registration_is_bounded_to_json_and_results_are_redacted() {
+        let input = br#"{"serverUrl":"https://private.example","registerToken":"secret-token","deviceName":"private-device"}"#;
+        assert!(matches!(
+            test_request("register", input),
+            Ok(Request::Register { .. })
+        ));
+        assert!(test_request(
+            "register",
+            br#"{"serverUrl":"x","registerToken":"y","deviceName":"z","extra":1}"#
+        )
+        .is_err());
+        let connection = serde_json::json!({"registered":true,"serverUrl":"https://private.example","ownDeviceId":"private-device","lastError":"secret-token","apiLevel":42,"credentialStorage":"ready"});
+        let output = test_redact("register", &connection).to_string();
+        assert!(output.contains("registered"));
+        for secret in ["private.example", "private-device", "secret-token"] {
+            assert!(!output.contains(secret));
+        }
+        let dashboard = serde_json::json!({"categories":[{"id":"private-id","name":"private-name","used_millis":123,"remaining_millis":456}]});
+        let output = test_redact("dashboard", &dashboard).to_string();
+        assert!(!output.contains("private"));
+        assert!(output.contains("123"));
+    }
     #[test]
     fn scheduled_start_is_preferred_and_errors_do_not_start_an_unsupervised_owner() {
         use std::cell::Cell;

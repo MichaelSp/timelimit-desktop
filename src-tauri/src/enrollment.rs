@@ -284,7 +284,7 @@ mod observed_app_tests {
     }
 
     #[test]
-    #[ignore = "writes and removes a uniquely scoped synthetic item in the user's macOS Keychain"]
+    #[ignore = "writes and removes a uniquely scoped synthetic item in the OS credential store"]
     fn native_keychain_observed_apps_restore_across_processes() {
         const PHASE: &str = "TIMELIMIT_KEYCHAIN_SMOKE_PHASE";
         const BINDING: &str = "TIMELIMIT_KEYCHAIN_SMOKE_BINDING";

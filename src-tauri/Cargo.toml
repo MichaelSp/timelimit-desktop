@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { optional = true, version = "2", features = [] }
 
 [dependencies]
 # keyring has no default native backend. These select Apple Keychain, Windows
@@ -15,7 +15,7 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { optional = true, version = "2", features = ["tray-icon"] }
 timelimit-policy = { path = "../crates/policy" }
 timelimit-store = { path = "../crates/store" }
 timelimit-protocol = { path = "../crates/protocol" }
@@ -52,4 +52,6 @@ windows = { version = "0.101", features = [
 ] }
 
 [features]
-custom-protocol = ["tauri/custom-protocol"]
+default = ["tray"]
+tray = ["dep:tauri", "dep:tauri-build"]
+custom-protocol = ["tray", "tauri/custom-protocol"]
