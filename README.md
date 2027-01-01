@@ -128,3 +128,21 @@ confirm unavailable or unknown values stay explicit, close/reopen through the
 tray, and quit from the tray. macOS helper registration is opt-in; see the
 commands and lifecycle limitations in [docs/mvp-scope.md](docs/mvp-scope.md).
 Compilation alone does not validate AppKit, launchd, or tray behavior.
+
+### Windows GNU tray runtime
+
+After building the x64 Windows GNU tray executable, stage its WebView2 loader
+next to the executable before launching it:
+
+```powershell
+./scripts/windows-stage-webview2-loader.ps1
+# For a release build or a custom Cargo target directory:
+./scripts/windows-stage-webview2-loader.ps1 -Profile release -TargetDirectory 'C:\path\to\target'
+```
+
+The script uses the x64 loader from the `webview2-com-sys` build output and
+fails if no executable or loader exists, or if multiple different loaders are
+present. In the latter case, clean stale build outputs and rebuild. This stages
+only the loader DLL; the WebView2 runtime is still required on the machine.
+For an explicit Cargo target triple, pass its directory (for example,
+`src-tauri/target/x86_64-pc-windows-gnu`) as `-TargetDirectory`.
