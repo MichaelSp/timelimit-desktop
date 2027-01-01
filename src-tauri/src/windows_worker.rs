@@ -369,6 +369,24 @@ fn test_client_command(args: Vec<std::ffi::OsString>) -> Result<(), &'static str
         .map_err(|_| UNAVAILABLE)?;
     result.map(|_| ())
 }
+
+#[test]
+#[ignore = "Requires an enrolled Windows account and live server"]
+fn live_windows_policy_pull() {
+    let dir = expected_directory().unwrap();
+    let storage = enrollment::NativeEnrollmentStorage::open(&dir.join("enrollment.sqlite3"))
+        .ok()
+        .expect("Windows enrollment storage unavailable");
+    let mut connection = ServerConnection::new(storage);
+    let snapshot = connection
+        .sync_with_monotonic_clock(&HttpTransport::new().unwrap(), monotonic::unix_ms)
+        .unwrap();
+    assert!(snapshot.desktop_sync_v1, "Missing desktopSync v1");
+    assert!(snapshot.clock_sample.is_some(), "Missing usable desktopPolicy v2 clock sample");
+    assert!(connection.trusted_clock().is_some(), "Untrusted server time");
+    assert_eq!(snapshot.health, timelimit_protocol::PolicyHealth::Ready);
+}
+
 fn expected_directory() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("io.timelimit.desktop.observe"))
 }
