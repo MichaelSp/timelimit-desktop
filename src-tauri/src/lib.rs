@@ -423,13 +423,15 @@ fn sync(server: &ServerState) -> Result<ConnectionStatus, &'static str> {
     if !outcome.pull_succeeded {
         return Err(outcome
             .pull_error
-            .map_or("Server synchronization failed.", |error| error.message()));
+            .map_or(POLICY_NOT_USABLE, |error| error.message()));
     }
     if outcome.capability_error.is_some() {
         return Err("Policy was synchronized, but desktop capability registration failed.");
     }
     Ok(outcome.status)
 }
+
+const POLICY_NOT_USABLE: &str = "Server reached, but no usable desktop policy with trusted time was received. Check child assignment and server support for desktopPolicy v2.";
 
 fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome, &'static str> {
     let store = &server.store;

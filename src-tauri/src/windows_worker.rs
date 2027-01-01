@@ -156,7 +156,7 @@ fn call(directory: &Path, request: &Request, timeout: Duration) -> Result<Value,
             "Category dashboard unavailable.",
             "Desktop capability registration failed.",
             "Policy was synchronized, but desktop capability registration failed.",
-            "Server synchronization failed.",
+            super::POLICY_NOT_USABLE,
         ] {
             if message == reason { return reason; }
         }
