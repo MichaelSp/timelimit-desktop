@@ -45,8 +45,9 @@ profiles or multiple sessions of the same account.
 1. Build the UI and native app as below. From the managed account, optionally
    register login startup with
    `./scripts/windows-worker-install.ps1 -ExecutablePath 'C:\path\to\timelimit-desktop.exe'`.
-   The scheduled task restarts a failed task instance, not a worker launched
-   directly by the tray. Launch the app and enroll with an Android-issued code.
+   The tray starts the scheduled worker when installed; otherwise it launches
+   an unsupervised worker. Reinstall older tasks to enable supervision.
+   Launch the app and enroll with an Android-issued code.
 2. In elevated 64-bit PowerShell, an administrator must approve each managed
    application, for example
    `./scripts/windows-approve-app.ps1 -Account 'PC\Child' -ExecutablePath 'C:\Program Files\Example\study.exe'`.
@@ -62,9 +63,16 @@ profiles or multiple sessions of the same account.
    Android and use **Refresh** or wait for polling. Check the warning at one
    minute or less, then foreground the app again after dismissing the dialog.
    Test tray exit with [the disposable smoke harness](scripts/windows-enrollment-sync-smoke.ps1).
-   Unapproved or unassigned apps are not controlled. Parent health reporting,
+   Unapproved apps are never controlled. By default, approved but unassigned
+   apps are allowed and the idle threshold is five minutes. To override both
+   locally, in elevated 64-bit PowerShell run
+   `./scripts/windows-configure-user.ps1 -Account 'PC\Child' -IdleSeconds 300 -BlockUnassigned`.
+   Omit the switch to allow unassigned apps; use `-Remove` to restore defaults.
+   These settings belong to the OS account, not the Android device. Remove
+   them before re-enrollment. Parent health reporting,
    compatibility preflight and the real cross-repository journey remain unverified.
-4. To remove an approval repeat step 2 with `-Revoke`. Run
+4. To remove an approval repeat step 2 with `-Revoke`. Remove any local settings
+   as described above. Run
    `./scripts/windows-worker-remove.ps1` as the managed user to remove login
    startup. Quit the tray and sign out to stop any remaining worker. Removing
    startup does not remove enrollment. Before deleting local data, reconcile

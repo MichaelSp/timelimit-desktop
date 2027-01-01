@@ -8,6 +8,8 @@ mod process_instance;
 #[cfg(target_os = "macos")]
 mod session_eligibility;
 #[cfg(target_os = "windows")]
+mod windows_account;
+#[cfg(target_os = "windows")]
 mod windows_decisions;
 #[cfg(target_os = "windows")]
 mod windows_identity;
@@ -15,6 +17,8 @@ mod windows_identity;
 mod windows_runtime;
 #[cfg(target_os = "windows")]
 mod windows_session;
+#[cfg(target_os = "windows")]
+mod windows_settings;
 #[cfg(target_os = "windows")]
 mod windows_warning;
 #[cfg(target_os = "windows")]

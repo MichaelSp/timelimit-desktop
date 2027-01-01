@@ -34,7 +34,6 @@ use windows::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
-const IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 const MAX_POLICY_AGE: Duration = Duration::from_secs(10 * 60);
 
 struct ProcessHandle(HANDLE);
@@ -178,7 +177,7 @@ fn eligible_active_session() -> bool {
         return false;
     }
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
-    now.wrapping_sub(input.dwTime) < IDLE_LIMIT.as_millis() as u32
+    now.wrapping_sub(input.dwTime) < super::windows_settings::load().idle_seconds * 1_000
 }
 
 fn rule(value: &CachedRule) -> Option<TimeLimitRule> {
@@ -507,6 +506,11 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
                             .map(move |app| (category, app))
                     });
                     let Some((category, app)) = matching.next() else {
+                        // Only an authenticated, locally approved foreground image reaches
+                        // this point, and only after a fresh, valid policy was checked.
+                        if super::windows_settings::load().block_unassigned {
+                            terminate_if_same(&process);
+                        }
                         return;
                     };
                     if matching.next().is_some() || app.device_id != device_id {
