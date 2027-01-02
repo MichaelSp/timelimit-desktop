@@ -60,6 +60,9 @@ jobs:
       - name: Build UI
         working-directory: ui
         run: npm run build
+      - name: Test UI
+        working-directory: ui
+        run: npm test
 
   native:
     name: CI / native (${{ matrix.os }})
@@ -94,6 +97,19 @@ jobs:
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - name: Test native shell
         run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Check Windows service and setup scripts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path windows-service/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($script in Get-ChildItem scripts/windows-*.ps1) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw ($errors | Out-String) }
+          }
+          ./scripts/windows-enrollment-sync-smoke.ps1 -SelfTest
       - name: Lint native shell
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
       - name: Check Apple Silicon native targets

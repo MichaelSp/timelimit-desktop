@@ -8,7 +8,21 @@ mod process_instance;
 #[cfg(target_os = "macos")]
 mod session_eligibility;
 #[cfg(target_os = "windows")]
+mod windows_account;
+#[cfg(target_os = "windows")]
+mod windows_decisions;
+#[cfg(target_os = "windows")]
+mod windows_identity;
+#[cfg(target_os = "windows")]
 mod windows_runtime;
+#[cfg(target_os = "windows")]
+mod windows_session;
+#[cfg(target_os = "windows")]
+mod windows_settings;
+#[cfg(target_os = "windows")]
+mod windows_warning;
+#[cfg(target_os = "windows")]
+mod windows_worker;
 // Exercise the compatibility encoder without publishing plaintext inventory.
 #[cfg(all(test, target_os = "windows"))]
 mod windows_inventory;
@@ -20,6 +34,12 @@ use background::{
     get_category_dashboard, get_connection_status, get_foreground_app, get_status, register_device,
     sync_server_status,
 };
+#[cfg(target_os = "windows")]
+#[cfg(feature = "tray")]
+use windows_worker::{
+    get_category_dashboard, get_connection_status, get_foreground_app, get_status, register_device,
+    sync_server_status,
+};
 
 /// CLI service operations are dispatched before constructing any Tauri UI.
 pub fn background_command() -> Option<Result<(), &'static str>> {
@@ -27,7 +47,11 @@ pub fn background_command() -> Option<Result<(), &'static str>> {
     {
         background::command()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_worker::command()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         None
     }
@@ -45,6 +69,7 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(feature = "tray")]
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
@@ -217,7 +242,7 @@ fn start_foreground_observer(_observer: &ForegroundObserverState, _server: &Serv
 }
 
 #[tauri::command]
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn get_foreground_app(state: State<'_, ForegroundObserverState>) -> ForegroundAppObservation {
     state.coarse_status()
 }
@@ -241,7 +266,7 @@ impl EnrollmentStorage for UnavailableEnrollmentStorage {
 }
 
 #[tauri::command]
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn get_connection_status(state: State<'_, ServerState>) -> Result<ConnectionStatus, &'static str> {
     state
         .connection
@@ -250,11 +275,10 @@ fn get_connection_status(state: State<'_, ServerState>) -> Result<ConnectionStat
         .map_err(|_| "Server operation in progress or unavailable.")
 }
 
-#[tauri::command]
 #[cfg(target_os = "windows")]
-fn get_category_dashboard(
-    server: State<'_, ServerState>,
-    store: State<'_, LocalStoreState>,
+fn category_dashboard(
+    server: &ServerState,
+    store: &LocalStoreState,
 ) -> Result<serde_json::Value, &'static str> {
     let connection = server
         .connection
@@ -301,7 +325,7 @@ fn get_category_dashboard() -> Result<serde_json::Value, &'static str> {
 }
 
 #[tauri::command]
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 async fn register_device(
     state: State<'_, ServerState>,
     server_url: String,
@@ -365,21 +389,7 @@ fn register_with_policy_refresh(
         .ok_or("Local policy storage unavailable.")?
         .to_owned();
     let sync_result = sync_with_durable_requests(&mut connection, &transport, &store);
-    let trusted_clock_available = connection.trusted_clock().is_some();
-    let pull_succeeded = policy_pull_usable(sync_result.is_ok(), trusted_clock_available);
-    match sync_result {
-        Ok(snapshot) => persist_policy_snapshot(
-            &store,
-            &binding,
-            snapshot,
-            policy_received_at_unix_seconds(&connection)?,
-        )?,
-        Err(
-            timelimit_protocol::Error::InvalidResponse
-            | timelimit_protocol::Error::ResponseTooLarge,
-        ) => invalidate_policy_snapshot(&store, &binding)?,
-        Err(_) => {}
-    }
+    let pull_succeeded = apply_policy_refresh(&store, &binding, &connection, sync_result)?;
     // This has no inventory/key material. It records the server-side
     // desktop capability required before a later encrypted upload.
     register_desktop_capability(&mut connection, &transport, &store)
@@ -394,7 +404,7 @@ fn register_with_policy_refresh(
 }
 
 #[tauri::command]
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 async fn sync_server_status(
     state: State<'_, ServerState>,
 ) -> Result<ConnectionStatus, &'static str> {
@@ -413,13 +423,15 @@ fn sync(server: &ServerState) -> Result<ConnectionStatus, &'static str> {
     if !outcome.pull_succeeded {
         return Err(outcome
             .pull_error
-            .map_or("Server synchronization failed.", |error| error.message()));
+            .map_or(POLICY_NOT_USABLE, |error| error.message()));
     }
     if outcome.capability_error.is_some() {
         return Err("Policy was synchronized, but desktop capability registration failed.");
     }
     Ok(outcome.status)
 }
+
+const POLICY_NOT_USABLE: &str = "Server reached, but no usable desktop policy with trusted time was received. Check child assignment and server support for desktopPolicy v2.";
 
 fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome, &'static str> {
     let store = &server.store;
@@ -433,24 +445,10 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
         .ok_or("Local policy storage unavailable.")?
         .to_owned();
     let sync_result = sync_with_durable_requests(&mut connection, &transport, &store);
-    let trusted_clock_available = connection.trusted_clock().is_some();
-    let pull_succeeded = policy_pull_usable(sync_result.is_ok(), trusted_clock_available);
     let transient_network_failure =
         matches!(sync_result, Err(timelimit_protocol::Error::NetworkFailure));
     let pull_error = sync_result.as_ref().err().copied();
-    match sync_result {
-        Ok(snapshot) => persist_policy_snapshot(
-            &store,
-            &binding,
-            snapshot,
-            policy_received_at_unix_seconds(&connection)?,
-        )?,
-        Err(
-            timelimit_protocol::Error::InvalidResponse
-            | timelimit_protocol::Error::ResponseTooLarge,
-        ) => invalidate_policy_snapshot(&store, &binding)?,
-        Err(_) => {}
-    }
+    let pull_succeeded = apply_policy_refresh(&store, &binding, &connection, sync_result)?;
     let capability_error = register_desktop_capability(&mut connection, &transport, &store).err();
     Ok(PolicyRefreshOutcome {
         status: connection.status(),
@@ -459,6 +457,53 @@ fn sync_with_policy_refresh(server: &ServerState) -> Result<PolicyRefreshOutcome
         transient_network_failure,
         capability_error,
     })
+}
+
+// The protocol retains an earlier clock when a fresh response has no sample.
+fn apply_policy_refresh(
+    store: &Arc<Mutex<Option<Store>>>,
+    binding: &str,
+    connection: &ServerConnection<Box<dyn EnrollmentStorage>>,
+    result: Result<timelimit_protocol::PolicySnapshot, timelimit_protocol::Error>,
+) -> Result<bool, &'static str> {
+    match result {
+        Ok(snapshot) => {
+            #[cfg(target_os = "windows")]
+            let received_at = match (
+                snapshot.clock_sample.is_some(),
+                policy_received_at_unix_seconds(connection),
+            ) {
+                (true, Ok(received_at)) => received_at,
+                _ => {
+                    invalidate_policy_snapshot(store, binding)?;
+                    return Ok(false);
+                }
+            };
+            #[cfg(not(target_os = "windows"))]
+            let received_at = policy_received_at_unix_seconds(connection)?;
+            let usable = policy_pull_usable(true, connection.trusted_clock().is_some());
+            persist_policy_snapshot(store, binding, snapshot, received_at)?;
+            Ok(usable)
+        }
+        Err(error) => {
+            if should_invalidate_failed_pull(error, cfg!(target_os = "windows")) {
+                invalidate_policy_snapshot(store, binding)?;
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn should_invalidate_failed_pull(error: timelimit_protocol::Error, windows: bool) -> bool {
+    if windows {
+        error != timelimit_protocol::Error::NetworkFailure
+    } else {
+        matches!(
+            error,
+            timelimit_protocol::Error::InvalidResponse
+                | timelimit_protocol::Error::ResponseTooLarge
+        )
+    }
 }
 
 fn sync_with_durable_requests(
@@ -636,7 +681,7 @@ struct LocalStatus {
 }
 
 #[tauri::command]
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn get_status(store: State<'_, LocalStoreState>) -> LocalStatus {
     local_status(&store)
 }
@@ -675,6 +720,7 @@ fn local_status(store: &LocalStoreState) -> LocalStatus {
 }
 
 #[cfg(not(target_os = "macos"))]
+#[cfg(feature = "tray")]
 fn initialize_local_store(app: &tauri::App) -> LocalStoreState {
     initialize_local_store_at(app.path().app_data_dir().ok().as_deref())
 }
@@ -690,6 +736,7 @@ fn initialize_local_store_at(directory: Option<&std::path::Path>) -> LocalStoreS
 }
 
 #[cfg(not(target_os = "macos"))]
+#[cfg(feature = "tray")]
 fn initialize_server_state(app: &tauri::App, store: Arc<Mutex<Option<Store>>>) -> ServerState {
     initialize_server_state_at(app.path().app_data_dir().ok().as_deref(), store)
 }
@@ -732,6 +779,8 @@ fn background_sync_once(server: &ServerState) -> Duration {
     }
     match sync_with_policy_refresh(server) {
         Ok(outcome) if outcome.pull_succeeded && outcome.capability_error.is_none() => {
+            #[cfg(target_os = "windows")]
+            windows_runtime::publish_inventory(server);
             BACKGROUND_SYNC_INTERVAL
         }
         _ => BACKGROUND_RETRY_INTERVAL,
@@ -751,6 +800,7 @@ fn start_background_sync(server: &ServerState) {
         });
 }
 // Small monochrome T; no file access or external icon assets needed.
+#[cfg(feature = "tray")]
 fn tray_icon() -> Image<'static> {
     let mut rgba = vec![0; 16 * 16 * 4];
     for y in 2..14 {
@@ -763,6 +813,7 @@ fn tray_icon() -> Image<'static> {
     Image::new_owned(rgba, 16, 16)
 }
 
+#[cfg(feature = "tray")]
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -776,7 +827,9 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             background::setup(app)?;
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            windows_worker::setup(app)?;
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
                 let observer = ForegroundObserverState::new();
                 app.manage(observer);
@@ -856,6 +909,71 @@ mod tests {
         assert!(policy_pull_usable(true, true));
         assert!(!policy_pull_usable(true, false));
         assert!(!policy_pull_usable(false, true));
+    }
+
+    #[test]
+    fn failed_pull_invalidation_preserves_only_windows_network_failures() {
+        use timelimit_protocol::Error;
+        assert!(!should_invalidate_failed_pull(Error::NetworkFailure, true));
+        for error in [
+            Error::HttpStatus,
+            Error::Transport,
+            Error::InvalidResponse,
+            Error::ResponseTooLarge,
+        ] {
+            assert!(should_invalidate_failed_pull(error, true));
+        }
+        assert!(!should_invalidate_failed_pull(Error::HttpStatus, false));
+        assert!(should_invalidate_failed_pull(Error::InvalidResponse, false));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_refresh_invalidates_stale_policy_without_a_fresh_clock() {
+        let binding = "a".repeat(64);
+        let mut local = memory_store();
+        local
+            .save_policy_snapshot(&PolicySnapshot {
+                enrollment_binding: binding.clone(),
+                full_version: 1,
+                api_level: 1,
+                received_at_unix_seconds: 1,
+                health: PolicyHealth::Ready,
+                policy: serde_json::from_value(serde_json::json!({"categories": [{
+                    "category_id": "CAT123", "title": "C", "base_version": "ABCD",
+                    "assignment_version": "ABCD", "rules_version": "ABCD", "usage_version": "ABCD",
+                    "assigned_apps": [], "rules": [], "usage": []
+                }]}))
+                .unwrap(),
+            })
+            .unwrap();
+        let store = Arc::new(Mutex::new(Some(local)));
+        let connection = ServerConnection::new(
+            Box::new(UnavailableEnrollmentStorage) as Box<dyn EnrollmentStorage>
+        );
+        let snapshot = timelimit_protocol::PolicySnapshot {
+            full_version: 2,
+            api_level: 1,
+            health: timelimit_protocol::PolicyHealth::Ready,
+            desktop_sync_v1: true,
+            policy: timelimit_store::CachedPolicy { categories: vec![] },
+            clock_sample: None,
+            reconcile_through: None,
+            captured_usage_frontier: None,
+        };
+        assert!(!apply_policy_refresh(&store, &binding, &connection, Ok(snapshot)).unwrap());
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .policy_snapshot()
+                .unwrap()
+                .unwrap()
+                .health,
+            PolicyHealth::Inactive
+        );
     }
 
     #[test]

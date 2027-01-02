@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "tsc && node build.mjs",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test": "node --test ui.test.mjs"
   },
   "devDependencies": {
     "typescript": "~7.1.0"

@@ -2,6 +2,8 @@
 //! Credentials and server payloads never implement Serialize or Debug.
 
 pub mod clock;
+#[cfg(target_os = "windows")]
+mod windows_compat;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -188,6 +190,11 @@ pub struct HttpResponse {
 /// Injectable for contract tests. Implementations must bound I/O time and bytes.
 pub trait Transport {
     fn post(&self, url: Url, body: Value) -> Result<HttpResponse, Error>;
+
+    /// Retrieve the server's current Unix time in milliseconds, if supported.
+    fn server_time_ms(&self, _server: &Url) -> Result<u64, Error> {
+        Err(Error::Transport)
+    }
 }
 
 pub struct HttpTransport(reqwest::blocking::Client);
@@ -219,6 +226,36 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
+    fn server_time_ms(&self, server: &Url) -> Result<u64, Error> {
+        let url = server.join("time").map_err(|_| Error::InvalidUrl)?;
+        let response = self.0.get(url).send().map_err(|_| Error::NetworkFailure)?;
+        if !response.status().is_success() {
+            return Err(Error::HttpStatus);
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(Error::ResponseTooLarge);
+        }
+        let mut body = Vec::new();
+        response
+            .take(MAX_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| Error::NetworkFailure)?;
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err(Error::ResponseTooLarge);
+        }
+        #[derive(Deserialize)]
+        struct ServerTime {
+            #[serde(deserialize_with = "deserialize_safe_integer")]
+            ms: u64,
+        }
+        serde_json::from_slice::<ServerTime>(&body)
+            .map(|time| time.ms)
+            .map_err(|_| Error::InvalidResponse)
+    }
+
     fn post(&self, url: Url, body: Value) -> Result<HttpResponse, Error> {
         let response = self
             .0
@@ -879,6 +916,16 @@ pub fn canonical_windows_app_id(value: &str) -> Option<String> {
 
 pub fn canonical_windows_inventory_id(value: &str) -> Option<String> {
     canonical_windows_app_id(value).map(|app| format!("win:{app}"))
+}
+
+/// Windows producers must explicitly tag executable names. Untagged IDs
+/// retain the legacy AppKit interpretation, including bundles ending in .exe.
+pub fn canonical_desktop_inventory_id(value: &str) -> Option<String> {
+    if value.starts_with("win:") {
+        canonical_windows_inventory_id(value)
+    } else {
+        canonical_macos_inventory_id(value)
+    }
 }
 
 /// Apply a complete server `categoryApp` snapshot to an already validated
@@ -1712,12 +1759,19 @@ impl<S: EnrollmentStorage> Connection<S> {
         let enrollment = self.enrollment.as_mut().ok_or(Error::NotRegistered)?;
         // Always request a complete typed policy; do not advertise unrelated
         // Android clientLevel features.
+        #[cfg(target_os = "windows")]
+        let windows_pull = monotonic_ms.is_some();
         let request_status = |policy_version: Option<u8>| {
             let mut status = json!({
                 "devices": "", "apps": {}, "categories": {}, "users": "",
                 "desktopSync": {"version": 1}
             });
             status["kri"] = json!(request_cursor);
+            // Level 2 includes interval usage in the standard category response.
+            #[cfg(target_os = "windows")]
+            if windows_pull {
+                status["clientLevel"] = json!(2);
+            }
             if let Some(version) = policy_version {
                 status["desktopPolicy"] = json!({"version": version});
             }
@@ -1742,6 +1796,26 @@ impl<S: EnrollmentStorage> Connection<S> {
         };
         match result {
             Ok(data) => {
+                #[cfg(target_os = "windows")]
+                let (projected, request_started_ms, received_ms) = {
+                    if windows_pull
+                        && data.get("desktopPolicy").is_none()
+                        && has_supported_desktop_sync(data.get("desktopSync"))
+                        && data.pointer("/devices/data").is_some()
+                        && data.pointer("/users/data").is_some()
+                    {
+                        // Measure the independent /time request, not the policy pull.
+                        // Keep the previous anchor for backwards-time detection.
+                        let start = monotonic_ms.as_mut().map(|clock| clock());
+                        let server_ms = transport.server_time_ms(&enrollment.server)?;
+                        let end = monotonic_ms.as_mut().map(|clock| clock());
+                        let projected =
+                            windows_compat::project(&data, &enrollment.own_device_id, server_ms)?;
+                        (Some(projected), start, end)
+                    } else {
+                        (None, request_started_ms, received_ms)
+                    }
+                };
                 let (device_public_key, device_keys) =
                     parse_device_signing_keys(data.get("devices"), &enrollment.own_device_id)?;
                 let pending_type3 = parse_type3_requests(data.get("krq"))?;
@@ -1752,7 +1826,10 @@ impl<S: EnrollmentStorage> Connection<S> {
                     self.last_error = Some(Error::InvalidResponse);
                     return Err(Error::InvalidResponse);
                 }
-                let mut snapshot = match parse_policy_snapshot(&data) {
+                #[cfg(not(target_os = "windows"))]
+                let projected: Option<PolicySnapshot> = None;
+                let mut snapshot = match projected.map_or_else(|| parse_policy_snapshot(&data), Ok)
+                {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
                         if data
@@ -1865,7 +1942,7 @@ impl<S: EnrollmentStorage> Connection<S> {
             .into_iter()
             .map(|observation| {
                 Ok(ObservedDesktopApp {
-                    canonical_id: canonical_macos_inventory_id(&observation.canonical_id)
+                    canonical_id: canonical_desktop_inventory_id(&observation.canonical_id)
                         .ok_or(Error::InvalidInput)?,
                     display_name: observation.display_name,
                 })
@@ -2379,6 +2456,39 @@ mod tests {
     use std::cell::RefCell;
     use timelimit_keyexchange::{EnrollmentSecrets, KeyPair, KeyRequestSignedData};
     use timelimit_store::Limits;
+
+    #[test]
+    fn time_endpoint_keeps_server_prefix_and_rejects_bad_samples() {
+        use std::{io::Write, net::TcpListener};
+        let transport = HttpTransport::new().unwrap();
+        for (status, body, expected) in [
+            ("200 OK", r#"{"ms":1700000000000}"#, Ok(1700000000000)),
+            ("200 OK", r#"{"ms":-1}"#, Err(Error::InvalidResponse)),
+            ("302 Found", "{}", Err(Error::HttpStatus)),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = Url::parse(&format!(
+                "http://{}/prefix/",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut request)
+                    .unwrap();
+                assert_eq!(request, "GET /prefix/time HTTP/1.1\r\n");
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            assert_eq!(transport.server_time_ms(&base), expected);
+            server.join().unwrap();
+        }
+    }
 
     fn full_snapshot() -> Value {
         json!({
@@ -3535,10 +3645,15 @@ mod tests {
                 canonical_id: "mac:com.example.Browser".into(),
                 display_name: "Browser".into(),
             },
+            ObservedDesktopApp {
+                canonical_id: "win:Study.EXE".into(),
+                display_name: "Study".into(),
+            },
         ];
         let newer = vec![
             observed[0].clone(),
             observed[1].clone(),
+            observed[2].clone(),
             ObservedDesktopApp {
                 canonical_id: "mac:com.example.Notes".into(),
                 display_name: "Notes".into(),
@@ -3581,7 +3696,8 @@ mod tests {
             serde_json::from_slice::<Value>(&plaintext).unwrap()["apps"],
             json!([
                 {"id": "mac:com.example.editor", "displayName": "Editor"},
-                {"id": "mac:com.example.browser", "displayName": "Browser"}
+                {"id": "mac:com.example.browser", "displayName": "Browser"},
+                {"id": "win:study.exe", "displayName": "Study"}
             ])
         );
         connection

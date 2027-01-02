@@ -11,15 +11,12 @@
     <main>
       <h1>TimeLimit Desktop</h1>
       <p id="connection-message" class="status" role="status" aria-live="polite">Checking connection…</p>
-      <section id="connected" hidden>
-        <h2>Device registered</h2>
-        <p id="connection-details"></p>
-        <button id="sync" type="button">Sync status</button>
-      </section>
       <form id="setup">
         <fieldset id="setup-fields">
           <legend>Connect device</legend>
-          <p>TimeLimit observes foreground apps and reports usage. Blocking can close apps and cause unsaved work to be lost.</p>
+          <p>TimeLimit observes foreground apps and sends encrypted app names and identifiers, plus usage totals, to your server. Blocked apps can run briefly before closing, and unsaved work can be lost.</p>
+          <p>On Windows, a background worker continues after you quit the tray. Only apps approved by a local administrator are covered. The worker runs as this user and can be stopped. Offline changes take effect after reconnection; protection pauses when trusted time or policy expires.</p>
+          <p>Enrollment and usage remain on this account after quitting. Removing startup does not erase them or delete the server device. See the Windows removal instructions before disconnecting.</p>
           <label for="server-url">Server base URL (HTTPS)</label>
           <input id="server-url" name="serverUrl" type="url" placeholder="https://server.example" maxlength="2048" required>
           <label for="device-name">Device name</label>
@@ -37,7 +34,7 @@
         <p id="dashboard-message" role="status"></p>
         <ul id="category-list" class="category-list"></ul>
       </section>
-      <footer>Closing this window hides it. Use the tray menu to reopen or quit.</footer>
+      <footer>Closing this window hides it. Quitting the tray does not stop the background worker.</footer>
     </main>
   </body>
 </html>

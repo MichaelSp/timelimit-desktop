@@ -1,8 +1,7 @@
 //! Windows foreground observation, usage accounting, and fail-closed enforcement.
 //!
 //! The runtime deliberately keeps raw HWNDs, PIDs, paths, and process identity
-//! inside this module. Policy assignment uses only the canonical executable
-//! name supplied by the server (for example `notepad.exe`).
+//! inside native code. Policy names select only locally approved executions.
 
 use super::{NativeForegroundAppObservation, ServerState};
 use std::{
@@ -11,13 +10,13 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use timelimit_policy::{
     calendar_coordinates,
     remaining_time::{get_remaining_time_at, TimeLimitRule, UsedTimeItem},
 };
-use timelimit_store::{CachedCategory, CachedRule, CachedUsage};
+use timelimit_store::{CachedCategory, CachedRule};
 use windows::{
     core::PWSTR,
     Win32::{
@@ -35,7 +34,6 @@ use windows::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
-const IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 const MAX_POLICY_AGE: Duration = Duration::from_secs(10 * 60);
 
 struct ProcessHandle(HANDLE);
@@ -65,8 +63,7 @@ fn process_handle(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<ProcessHand
     unsafe { OpenProcess(access, false, pid).ok().map(ProcessHandle) }
 }
 
-fn process_identity(pid: u32) -> Option<(u64, String)> {
-    let handle = process_handle(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+fn process_identity(handle: &ProcessHandle) -> Option<(u64, String)> {
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -92,7 +89,12 @@ fn process_identity(pid: u32) -> Option<(u64, String)> {
         && name.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         });
-    valid.then_some((filetime_value(created), name))
+    if !valid {
+        return None;
+    }
+    let created = filetime_value(created);
+    super::windows_identity::approved(handle.0, &name, path.to_str()?, created)?;
+    Some((created, name))
 }
 
 fn capture_foreground() -> Option<ForegroundProcess> {
@@ -107,7 +109,18 @@ fn capture_foreground() -> Option<ForegroundProcess> {
     if pid == 0 {
         return None;
     }
-    let (creation_time, app_id) = process_identity(pid)?;
+    let handle = process_handle(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let (creation_time, app_id) = process_identity(&handle)?;
+    let mut verified_pid = 0;
+    unsafe {
+        if GetForegroundWindow() != window {
+            return None;
+        }
+        GetWindowThreadProcessId(window, Some(&mut verified_pid));
+    }
+    if verified_pid != pid {
+        return None;
+    }
     Some(ForegroundProcess {
         window,
         pid,
@@ -131,6 +144,9 @@ unsafe extern "system" {
 }
 
 fn eligible_active_session() -> bool {
+    if !super::windows_session::active_console_unlocked() {
+        return false;
+    }
     let desktop = unsafe { OpenInputDesktop(0, 0, 1) };
     if desktop.is_null() {
         return false;
@@ -161,41 +177,7 @@ fn eligible_active_session() -> bool {
         return false;
     }
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
-    now.wrapping_sub(input.dwTime) < IDLE_LIMIT.as_millis() as u32
-}
-
-fn unix_ms() -> Option<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_millis() as u64)
-}
-
-fn local_time_zone() -> Option<String> {
-    iana_time_zone::get_timezone().ok()
-}
-
-fn current_usage(
-    category: &CachedCategory,
-    effects: &[timelimit_store::UsageEffect],
-) -> Vec<CachedUsage> {
-    let mut usage = category.usage.clone();
-    for effect in effects
-        .iter()
-        .filter(|e| e.category_id == category.category_id)
-    {
-        if let Some(item) = usage.iter_mut().find(|item| item.day == effect.day_epoch) {
-            item.used_ms = item.used_ms.saturating_add(effect.used_ms);
-        } else {
-            usage.push(CachedUsage {
-                day: effect.day_epoch,
-                used_ms: effect.used_ms,
-                start_minute: 0,
-                end_minute: 1_439,
-            });
-        }
-    }
-    usage
+    now.wrapping_sub(input.dwTime) < super::windows_settings::load().idle_seconds * 1_000
 }
 
 fn rule(value: &CachedRule) -> Option<TimeLimitRule> {
@@ -216,7 +198,6 @@ fn evaluate_category(
     category: &CachedCategory,
     now_ms: u64,
     time_zone: &str,
-    effects: &[timelimit_store::UsageEffect],
 ) -> Option<(u64, u64, u64)> {
     if category.temp_blocked
         && (category.temp_block_time_ms == 0 || now_ms <= category.temp_block_time_ms)
@@ -232,8 +213,9 @@ fn evaluate_category(
         .iter()
         .map(rule)
         .collect::<Option<Vec<_>>>()?;
-    let usage = current_usage(category, effects)
-        .into_iter()
+    let usage = category
+        .usage
+        .iter()
         .map(|item| {
             UsedTimeItem::new(
                 i64::try_from(item.day).ok()?,
@@ -270,7 +252,7 @@ fn evaluate_category(
     let default_ms = remaining.default_ms();
     let including_extra_ms = remaining.including_extra_time_ms();
     Some((
-        if blocked { 0 } else { including_extra_ms },
+        including_extra_ms,
         default_ms,
         u64::try_from(coordinates.day_of_epoch).ok()?,
     ))
@@ -311,33 +293,15 @@ fn terminate_if_same(process: &ForegroundProcess) {
     if process.pid <= 4 || process.pid == std::process::id() {
         return;
     }
-    let Some(current) = capture_foreground() else {
-        return;
-    };
-    if current.window != process.window
-        || current.pid != process.pid
-        || current.creation_time != process.creation_time
-        || current.app_id != process.app_id
-    {
-        return;
-    }
     let Some(handle) = process_handle(
         process.pid,
         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
     ) else {
         return;
     };
-    let (mut created, mut exited, mut kernel, mut user) = (
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-    );
-    if unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) }
-        .is_ok()
-        && filetime_value(created) == process.creation_time
-        && eligible_active_session()
-        && capture_foreground().as_ref() == Some(process)
+    // Validate the actual termination handle, not just another lookup of the PID.
+    if process_identity(&handle)
+        .is_some_and(|(created, name)| created == process.creation_time && name == process.app_id)
     {
         let mut critical = Default::default();
         if unsafe { windows::Win32::System::Threading::IsProcessCritical(handle.0, &mut critical) }
@@ -346,9 +310,46 @@ fn terminate_if_same(process: &ForegroundProcess) {
         {
             return;
         }
+        let mut pid = 0;
+        if !eligible_active_session() || unsafe { GetForegroundWindow() } != process.window {
+            return;
+        }
+        unsafe {
+            GetWindowThreadProcessId(process.window, Some(&mut pid));
+        }
+        if pid != process.pid {
+            return;
+        }
         if let Err(error) = unsafe { TerminateProcess(handle.0, 1) } {
             eprintln!("Windows termination failed: {error:?}");
         }
+    }
+}
+
+pub(super) fn publish_inventory(server: &ServerState) {
+    let Ok(mut connection) = server.connection.lock() else {
+        return;
+    };
+    let Some(binding) = connection.policy_enrollment_binding() else {
+        return;
+    };
+    let Ok(apps) = super::enrollment::observed_app_storage().load(binding) else {
+        return;
+    };
+    if apps.is_empty() || apps.iter().any(|app| !app.canonical_id.starts_with("win:")) {
+        return;
+    }
+    let (Ok(encryptor), Ok(transport)) = (
+        connection.desktop_inventory_encryptor(),
+        timelimit_protocol::HttpTransport::new(),
+    ) else {
+        return;
+    };
+    let Ok(mut guard) = server.store.lock() else {
+        return;
+    };
+    if let Some(store) = guard.as_mut() {
+        let _ = connection.push_desktop_inventory_snapshot(&transport, store, &encryptor, apps);
     }
 }
 
@@ -356,10 +357,13 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
     thread::Builder::new()
         .name("windows-enforcement".into())
         .spawn(move || {
-            let mut last_tick = Instant::now();
+            let mut last_tick = super::monotonic::unix_ms();
             let mut previous: Option<ForegroundProcess> = None;
             let mut previous_eligible = false;
-            let mut previous_policy: Option<(String, String, u64)> = None;
+            let mut previous_policy = None;
+            let mut warnings = super::windows_warning::WarningTracker::default();
+            let inventory = super::enrollment::observed_app_storage();
+            let mut last_recorded = None;
             let mut interval = 0u64;
             let mut pending: Option<(String, String, u64, String, u64, u64)> = None;
             let mut nonce = [0u8; 16];
@@ -369,11 +373,14 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
             let session_id: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
             loop {
                 let tick = Instant::now();
-                let elapsed = tick.duration_since(last_tick);
-
-                last_tick = tick;
-                let process = capture_foreground();
-                let eligible = eligible_active_session();
+                let sampled_at = super::monotonic::unix_ms();
+                let elapsed = Duration::from_millis(sampled_at.saturating_sub(last_tick));
+                last_tick = sampled_at;
+                let sampled_binding = server.connection.try_lock().ok().and_then(|connection| {
+                    connection.policy_enrollment_binding().map(str::to_owned)
+                });
+                let eligible = sampled_binding.is_some() && eligible_active_session();
+                let process = eligible.then(capture_foreground).flatten();
                 let elapsed_ms = chargeable_interval(
                     previous.as_ref(),
                     process.as_ref(),
@@ -406,6 +413,9 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
                     else {
                         return;
                     };
+                    if sampled_binding.as_ref() != Some(&binding) {
+                        return;
+                    }
                     let Ok(mut store_guard) = server.store.lock() else {
                         return;
                     };
@@ -433,28 +443,54 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
                     let Some(process) = process else {
                         return;
                     };
-                    let Ok(Some(snapshot)) = store.policy_snapshot() else {
+                    if tick.elapsed() > POLL_INTERVAL || !eligible_active_session() {
+                        return;
+                    }
+                    let observed = (binding.clone(), process.app_id.clone());
+                    if eligible && last_recorded.as_ref() != Some(&observed) {
+                        let app = timelimit_protocol::ObservedDesktopApp {
+                            canonical_id: format!("win:{}", process.app_id),
+                            display_name: process.display_name.clone(),
+                        };
+                        if super::enrollment::record_observed_app(inventory.as_ref(), &binding, app)
+                            .is_ok()
+                        {
+                            last_recorded = Some(observed);
+                        }
+                    }
+                    let Ok(Some(mut snapshot)) = store.policy_snapshot() else {
                         return;
                     };
-                    let Some(now_ms) = unix_ms() else {
+                    let Some(clock) = connection.trusted_clock() else {
+                        return;
+                    };
+                    let Ok((now_ms, upper)) = clock.unix_ms_bounds(super::monotonic::unix_ms())
+                    else {
+                        return;
+                    };
+                    let time_zone = clock.time_zone();
+                    if calendar_coordinates(now_ms, upper, time_zone).is_none() {
                         return;
                     };
                     if snapshot.enrollment_binding != binding
                         || snapshot.health != timelimit_store::PolicyHealth::Ready
                         || now_ms / 1000 < snapshot.received_at_unix_seconds
-                        || now_ms / 1000
-                            > snapshot
+                        || upper / 1000
+                            >= snapshot
                                 .received_at_unix_seconds
                                 .saturating_add(MAX_POLICY_AGE.as_secs())
                     {
                         return;
                     }
-                    let Some(time_zone) = local_time_zone() else {
-                        return;
-                    };
                     let Ok(effects) = store.local_usage_effects(&binding) else {
                         return;
                     };
+                    if !super::windows_policy_activation::apply_usage_effects(
+                        &mut snapshot,
+                        &effects,
+                    ) {
+                        return;
+                    }
                     let Some(device_id) = connection.status().own_device_id.clone() else {
                         return;
                     };
@@ -464,29 +500,56 @@ pub(crate) fn start(observer: Arc<Mutex<NativeForegroundAppObservation>>, server
                             .iter()
                             .filter(|app| {
                                 app.platform == timelimit_store::DesktopPlatform::Windows
+                                    && app.device_id == device_id
                                     && app.bundle_id == process.app_id
                             })
                             .map(move |app| (category, app))
                     });
                     let Some((category, app)) = matching.next() else {
+                        // Only an authenticated, locally approved foreground image reaches
+                        // this point, and only after a fresh, valid policy was checked.
+                        if super::windows_settings::load().block_unassigned {
+                            terminate_if_same(&process);
+                        }
                         return;
                     };
                     if matching.next().is_some() || app.device_id != device_id {
                         return;
                     }
                     let Some((remaining, normal_remaining, day)) =
-                        evaluate_category(category, now_ms, &time_zone, &effects)
+                        evaluate_category(category, now_ms, time_zone)
                     else {
                         return;
                     };
-                    let policy_key = (binding.clone(), category.category_id.clone(), day);
-                    previous_policy = Some(policy_key.clone());
-                    if remaining == 0 {
-                        if eligible {
-                            terminate_if_same(&process);
-                        }
+                    if !eligible
+                        || evaluate_category(category, upper, time_zone)
+                            != Some((remaining, normal_remaining, day))
+                    {
                         return;
                     }
+                    let Some(fingerprint) =
+                        super::windows_policy_activation::enforcement_fingerprint(
+                            category, time_zone,
+                        )
+                    else {
+                        return;
+                    };
+                    let policy_key = (binding.clone(), fingerprint, day);
+                    let warning_key = format!(
+                        "{binding}:{}:{day}:{}",
+                        category.category_id, process.app_id
+                    );
+                    if warnings.observe(&warning_key, Some(Duration::from_millis(remaining))) {
+                        match super::windows_warning::show_warning(&process.display_name) {
+                            Some(result) => warnings.delivery_pending(&warning_key, result),
+                            None => warnings.delivery_failed(&warning_key),
+                        }
+                    }
+                    if remaining == 0 {
+                        terminate_if_same(&process);
+                        return;
+                    }
+                    previous_policy = Some(policy_key.clone());
                     if elapsed_ms > 0 && prior_policy.as_ref() == Some(&policy_key) {
                         let charge = elapsed_ms.min(remaining);
                         let used = charge.min(normal_remaining);
@@ -619,7 +682,7 @@ mod tests {
             end_minute: 1439,
             per_day: true,
         });
-        assert!(evaluate_category(&policy, 1_767_225_600_000, "UTC", &[]).is_none());
+        assert!(evaluate_category(&policy, 1_767_225_600_000, "UTC").is_none());
     }
 
     #[test]
@@ -632,9 +695,9 @@ mod tests {
             start_minute: minute,
             end_minute: minute + 1,
         });
-        assert_eq!(evaluate_category(&policy, now, "UTC", &[]).unwrap().0, 0);
+        assert_eq!(evaluate_category(&policy, now, "UTC").unwrap().0, 0);
         policy.disable_limits_until_ms = now + 1;
-        assert!(evaluate_category(&policy, now, "UTC", &[]).is_none());
+        assert!(evaluate_category(&policy, now, "UTC").is_none());
     }
 
     #[test]
@@ -643,7 +706,7 @@ mod tests {
         let mut policy = category();
         policy.temp_blocked = true;
         policy.temp_block_time_ms = now;
-        assert_eq!(evaluate_category(&policy, now, "UTC", &[]).unwrap().0, 0);
-        assert!(evaluate_category(&policy, now + 1, "UTC", &[]).is_none());
+        assert_eq!(evaluate_category(&policy, now, "UTC").unwrap().0, 0);
+        assert!(evaluate_category(&policy, now + 1, "UTC").is_none());
     }
 }

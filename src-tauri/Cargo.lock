@@ -3794,6 +3794,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-user-notifications",
  "plist",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3807,6 +3808,7 @@ dependencies = [
  "timelimit-protocol",
  "timelimit-store",
  "windows 0.101.0",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
