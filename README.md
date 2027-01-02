@@ -72,6 +72,13 @@ Reading these assignments does not publish a plaintext installed-app list.
    Android and use **Refresh** or wait for polling. Check the warning at one
    minute or less, then foreground the app again after dismissing the dialog.
    Test tray exit with [the disposable smoke harness](scripts/windows-enrollment-sync-smoke.ps1).
+   For an already assigned smoke target, an administrator can instead run
+   [the temporary approval helper](scripts/windows-smoke-approval.ps1) with
+   `-Source`, an independently verified `-Sha256`, and the managed `-Account`.
+   It copies only a `tlsmoke<32 lowercase hex digits>.exe` into a fresh Program Files
+   directory. Launch that copy as the managed user, not as administrator.
+   The helper revokes approval and removes its copy after 120 seconds by default;
+   leave it running until cleanup completes.
    Unapproved apps are never controlled. By default, approved but unassigned
    apps are allowed and the idle threshold is five minutes. To override both
    locally, in elevated 64-bit PowerShell run
