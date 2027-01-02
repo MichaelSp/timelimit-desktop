@@ -42,6 +42,15 @@ The user can stop it or modify its per-user state. Local authenticated loopback
 IPC relies on the user's private roaming app-data directory. Do not use shared
 profiles or multiple sessions of the same account.
 
+Windows requests a full category snapshot including interval usage. If the
+server advertises desktop sync v1 but omits the optional desktop policy, the
+worker matches its device to the assigned child in the standard sync response
+and samples the same server's `/time` endpoint. It uses the child's time zone,
+not the PC clock. Incomplete category groups, unsupported child restrictions
+and ambiguous assignments are rejected. Only reserved `windows.app.x` package
+identities map to Windows executables; ordinary Android apps are ignored.
+Reading these assignments does not publish a plaintext installed-app list.
+
 1. Build the UI and native app as below. From the managed account, optionally
    register login startup with
    `./scripts/windows-worker-install.ps1 -ExecutablePath 'C:\path\to\timelimit-desktop.exe'`.
